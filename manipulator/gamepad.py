@@ -1,0 +1,119 @@
+"""Чтение геймпада по конфигу раскладки.
+
+Номера осей не зашиты в код: они зависят от способа подключения и снимаются
+замером (tools/probe_gamepad.py). Здесь только логика нормировки.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pygame
+
+
+def _apply_deadzone(value: float, deadzone: float) -> float:
+    """Мёртвая зона с пересчётом остатка на полный диапазон.
+
+    Без пересчёта сустав трогался бы рывком: сразу за границей мёртвой зоны
+    скорость прыгала бы с нуля до deadzone-доли от максимума.
+    """
+    if abs(value) <= deadzone:
+        return 0.0
+    scaled = (abs(value) - deadzone) / (1.0 - deadzone)
+    return scaled if value > 0 else -scaled
+
+
+class GamepadUnavailable(RuntimeError):
+    pass
+
+
+class Gamepad:
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.stick: pygame.joystick.Joystick | None = None
+        self.name = ""
+        self.connected = False
+
+    def open(self) -> None:
+        pygame.init()
+        pygame.joystick.init()
+
+        wanted = self.cfg["device"]["name_contains"].lower()
+        # Выбираем по имени, а не по индексу: в системе стоит ViGEm-шина,
+        # которая умеет подсунуть виртуальный геймпад под индексом 0.
+        for index in range(pygame.joystick.get_count()):
+            stick = pygame.joystick.Joystick(index)
+            stick.init()
+            if wanted in stick.get_name().lower():
+                self.stick = stick
+                self.name = stick.get_name()
+                self.connected = True
+                return
+
+        raise GamepadUnavailable(
+            f"Геймпад с именем, содержащим {self.cfg['device']['name_contains']!r}, "
+            f"не найден. Включить его и дождаться подключения."
+        )
+
+    def pump(self) -> None:
+        """Обработать события. Здесь же ловим отключение геймпада."""
+        for event in pygame.event.get():
+            if event.type == pygame.JOYDEVICEREMOVED:
+                self.connected = False
+
+    def _axis(self, index: int) -> float:
+        if self.stick is None:
+            return 0.0
+        if index >= self.stick.get_numaxes():
+            return 0.0
+        return self.stick.get_axis(index)
+
+    def read(self) -> dict[str, float]:
+        """Доли максимальной скорости по каждому суставу, от -1 до 1.
+
+        При потере связи возвращаем нули: манипулятор обязан остановиться,
+        а не ехать дальше с последней заданной скоростью.
+        """
+        if not self.connected:
+            return {}
+
+        result: dict[str, float] = {}
+
+        for name, spec in self.cfg["axes"].items():
+            value = self._axis(spec["axis"])
+            value = _apply_deadzone(value, spec.get("deadzone", 0.0))
+            if spec.get("invert", False):
+                value = -value
+            result[name] = value
+
+        result["grip"] = self._read_grip()
+        return result
+
+    def _read_grip(self) -> float:
+        """Захват: два курка навстречу друг другу.
+
+        У курков покой равен -1, а не 0, и полный ход даёт +1 — их диапазон
+        вдвое шире стикового. Нормируем к 0..1 отдельно, иначе захват поехал бы
+        вдвое быстрее остальных суставов.
+        """
+        grip = self.cfg["grip"]
+        deadzone = grip.get("deadzone", 0.0)
+
+        total = 0.0
+        for role in ("close", "open"):
+            spec = grip[role]
+            rest = float(spec["rest"])
+            span = 1.0 - rest
+            raw = (self._axis(spec["axis"]) - rest) / span if span else 0.0
+            raw = max(0.0, min(1.0, raw))
+            if raw <= deadzone:
+                continue
+            pressed = (raw - deadzone) / (1.0 - deadzone)
+            # direction: max — в сторону max_us, min — в сторону min_us
+            total += pressed if spec["direction"] == "max" else -pressed
+
+        # Оба курка зажаты — суммарно ноль, захват стоит. Это разумно.
+        return max(-1.0, min(1.0, total))
+
+    def close(self) -> None:
+        pygame.quit()
