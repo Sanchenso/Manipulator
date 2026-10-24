@@ -33,6 +33,9 @@ class Gamepad:
         self.stick: pygame.joystick.Joystick | None = None
         self.name = ""
         self.connected = False
+        # Про какие оси уже ругались. Жаловаться каждый круг цикла нельзя:
+        # 50 раз в секунду — это не диагностика, а забитый экран.
+        self._warned_axes: set[int] = set()
 
     def open(self) -> None:
         pygame.init()
@@ -62,10 +65,32 @@ class Gamepad:
                 self.connected = False
 
     def _axis(self, index: int) -> float:
+        """Сырое значение оси. Нет такой оси — ноль, но громко.
+
+        Ноль здесь единственно верный ответ: несуществующая ось означает
+        «сустав не трогаем», а не «поехали наугад». Но молчать об этом
+        нельзя — снаружи это выглядит как исправно работающий геймпад,
+        у которого просто все стики в центре, и причину будут искать
+        где угодно, только не в номерах осей.
+        """
         if self.stick is None:
             return 0.0
-        if index >= self.stick.get_numaxes():
+
+        count = self.stick.get_numaxes()
+        if index >= count:
+            # Ругаемся один раз на ось: цикл крутится 50 раз в секунду,
+            # и жалоба каждый круг — это не диагностика, а забитый экран.
+            if index not in self._warned_axes:
+                self._warned_axes.add(index)
+                print(
+                    rf"""
+В конфиге раскладки задана ось {index}, а у геймпада «{self.name}»
+их всего {count} — то есть 0..{count - 1}. Сустав на этой оси двигаться
+не будет. Снять номера заново:
+    .\.venv\Scripts\python.exe tools\probe_gamepad.py"""
+                )
             return 0.0
+
         return self.stick.get_axis(index)
 
     def read(self) -> dict[str, float]:
@@ -88,6 +113,27 @@ class Gamepad:
 
         result["grip"] = self._read_grip()
         return result
+
+    def enabled(self) -> bool:
+        """Удерживается ли кнопка разрешения движения.
+
+        Это «рука на кнопке»: пока её держат, прошивка получает подтверждение
+        и позволяет руке ехать. Отпустили — подтверждение перестаёт приходить,
+        и через 300 мс всё встаёт. Отдельной команды «стоп» нет намеренно:
+        её потеря была бы опасной, а потеря подтверждения — безопасна.
+
+        Не назначена или геймпад отвалился — движения нет. Умолчание здесь
+        может быть только запрещающим.
+        """
+        if not self.connected or self.stick is None:
+            return False
+
+        number = (self.cfg.get("buttons") or {}).get("enable")
+        if number is None:
+            return False
+        if number >= self.stick.get_numbuttons():
+            return False
+        return bool(self.stick.get_button(number))
 
     def _read_grip(self) -> float:
         """Захват: два курка навстречу друг другу.

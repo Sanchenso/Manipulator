@@ -8,6 +8,11 @@
 Манипулятор при этом не задействован, Maestro не открывается.
 
     .\\.venv\\Scripts\\python.exe tools\\probe_gamepad.py
+    .\\.venv\\Scripts\\python.exe tools\\probe_gamepad.py --buttons
+
+С ключом --buttons опрашиваются кнопки, а не оси. Их номера так же
+неочевидны, и брать их из документации нельзя: раскладка осей этого
+геймпада с документацией уже разошлась.
 """
 
 import sys
@@ -24,6 +29,13 @@ STEPS = [
     ("grip.close", "ПРАВЫЙ курок RT — нажать до упора (закрыть захват)"),
     ("grip.open", "ЛЕВЫЙ курок LT — нажать до упора (открыть захват)"),
 ]
+
+BUTTON_STEPS = [
+    ("enable", "ЛЕВЫЙ бампер LB — нажать и ДЕРЖАТЬ (разрешение движения)"),
+]
+
+# Сколько длится свободный перебор кнопок после основного замера.
+EXPLORE_S = 15.0
 
 SAMPLE_HZ = 60
 RELEASED = 0.20     # отклонение меньше этого считаем покоем
@@ -109,11 +121,107 @@ def capture(stick: pygame.joystick.Joystick, rest: list[float]) -> tuple[int, fl
     return None
 
 
+def read_buttons(stick: pygame.joystick.Joystick) -> list[int]:
+    pygame.event.pump()
+    return [stick.get_button(i) for i in range(stick.get_numbuttons())]
+
+
+def wait_buttons_released(stick: pygame.joystick.Joystick) -> bool:
+    """Ждём, пока все кнопки отпущены. Иначе зажатая с прошлого шага перебьёт."""
+    deadline = time.monotonic() + STEP_TIMEOUT_S
+    warned = False
+    while time.monotonic() < deadline:
+        if not any(read_buttons(stick)):
+            return True
+        if not warned:
+            print("       (отпусти все кнопки...)", end=" ", flush=True)
+            warned = True
+        time.sleep(1 / SAMPLE_HZ)
+    return False
+
+
+def capture_button(stick: pygame.joystick.Joystick) -> int | None:
+    """Ждём нажатия и возвращаем номер кнопки.
+
+    Досматриваем короткое окно после первого срабатывания: бампер и курок
+    легко задеть вместе, и лучше сказать об этом вслух, чем записать в конфиг
+    кнопку, которую не нажимали.
+    """
+    deadline = time.monotonic() + STEP_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if any(read_buttons(stick)):
+            hold_until = time.monotonic() + HOLD_S
+            seen: set[int] = set()
+            while time.monotonic() < hold_until:
+                seen.update(i for i, v in enumerate(read_buttons(stick)) if v)
+                time.sleep(1 / SAMPLE_HZ)
+            if len(seen) > 1:
+                print(f"       нажато несколько: {sorted(seen)} — "
+                      f"повтори, нажимая только одну")
+                if not wait_buttons_released(stick):
+                    return None
+                continue
+            if seen:
+                return seen.pop()
+        time.sleep(1 / SAMPLE_HZ)
+    return None
+
+
+def probe_buttons(stick: pygame.joystick.Joystick) -> int:
+    print(f"\nКнопок у устройства: {stick.get_numbuttons()}")
+    print("Нажимай и держи — шаг засчитается сам, ENTER не нужен.\n")
+
+    results: dict[str, int] = {}
+    for key, prompt in BUTTON_STEPS:
+        print(f"[{key}] {prompt}")
+        if not wait_buttons_released(stick):
+            print("       не дождался отпускания, шаг пропущен")
+            continue
+        found = capture_button(stick)
+        if found is None:
+            print("       нажатия не было, шаг пропущен")
+            continue
+        print(f"       -> кнопка {found}")
+        results[key] = found
+
+    print("\n" + "=" * 60)
+    print("Фрагмент для config/gamepad_xbox.yaml:")
+    print("=" * 60)
+    if results:
+        print("buttons:")
+        for key, number in results.items():
+            print(f"  {key}: {number}")
+    else:
+        print("# НЕ ОПРЕДЕЛЕНО")
+    print("=" * 60)
+
+    # Свободный перебор: заодно видно, что вообще есть на этом геймпаде.
+    # Пригодится, когда будем назначать возврат домой и аварийную остановку.
+    print(f"\nСвободный перебор {EXPLORE_S:.0f} с — жми что хочешь, "
+          f"буду печатать номера.")
+    if wait_buttons_released(stick):
+        deadline = time.monotonic() + EXPLORE_S
+        last: set[int] = set()
+        while time.monotonic() < deadline:
+            now = {i for i, v in enumerate(read_buttons(stick)) if v}
+            for number in sorted(now - last):
+                print(f"  кнопка {number}")
+            last = now
+            time.sleep(1 / SAMPLE_HZ)
+    print("Готово.")
+
+    pygame.quit()
+    return 0
+
+
 def main() -> int:
     pygame.init()
     pygame.joystick.init()
 
     stick = pick_device()
+
+    if "--buttons" in sys.argv:
+        return probe_buttons(stick)
 
     print("\nНе трогай геймпад — снимаю значения в покое...")
     rest = measure_rest(stick)

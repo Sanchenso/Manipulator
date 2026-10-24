@@ -1,0 +1,265 @@
+#include "ble_link.h"
+
+#include <string.h>
+
+#include "arm.h"
+#include "ble_pad.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "joints.h"
+
+static const char *TAG = "ble_link";
+
+#define BLE_LINK_TASK_STACK 3072
+#define BLE_LINK_TASK_PRIO  5
+
+// Шаг выдачи скоростей. Совпадает с шагом самой задачи управления:
+// чаще бессмысленно, реже — значит дискретизировать уже готовые числа
+// второй раз.
+#define BLE_LINK_PERIOD_MS (1000 / ARM_LOOP_HZ)
+
+// Порядок суставов — по ИМЕНАМ, как и в протоколе link.c: в joints.h
+// строки могут переехать, а раскладка геймпада от этого меняться
+// не должна.
+static const char *const JOINT_BASE  = "base";
+static const char *const JOINT_LIFT  = "lift";
+static const char *const JOINT_REACH = "reach";
+static const char *const JOINT_GRIP  = "grip";
+
+static int s_base, s_lift, s_reach, s_grip;
+
+static SemaphoreHandle_t s_lock;
+static ble_pad_state_t s_pad;     // последнее состояние геймпада
+static bool s_have_pad;
+
+// Защёлка аварийной остановки. RB не шлёт «команду стоп» — он ПЕРЕСТАЁТ
+// подтверждать разрешение и держит это состояние до перевзвода. Команды
+// «стоп» в тракте по-прежнему нет и не будет.
+//
+// Удерживать LB для движения больше не нужно — решено 29.09.2026.
+// Разрешение подтверждается, пока пульт на связи и защёлка не взведена.
+//
+// Перевзвод — ОТДЕЛЬНОЕ нажатие RB с удержанием BLE_LINK_REARM_MS.
+// Отдельное, потому что тот, кто ударил по RB и не отпустил, иначе сам же
+// снял бы свою остановку через две секунды. Через разрыв связи защёлка
+// НЕ сбрасывается: аварийная остановка, которую отменяет севшая
+// батарейка в пульте, — это не аварийная остановка.
+static bool s_latched;
+
+// С какого момента RB удерживается. Ноль — отпущена.
+static int64_t s_rb_held_since_us;
+
+// Была ли защёлка взведена УЖЕ, когда началось нынешнее нажатие RB.
+// Только такое нажатие может перевзвести.
+static bool s_rb_press_was_latched;
+
+static esp_err_t resolve_joints(void)
+{
+    s_base = arm_joint_index(JOINT_BASE);
+    s_lift = arm_joint_index(JOINT_LIFT);
+    s_reach = arm_joint_index(JOINT_REACH);
+    s_grip = arm_joint_index(JOINT_GRIP);
+
+    if (s_base < 0 || s_lift < 0 || s_reach < 0 || s_grip < 0) {
+        ESP_LOGE(TAG, "раскладка и joints.h разошлись: base=%d lift=%d "
+                      "reach=%d grip=%d", s_base, s_lift, s_reach, s_grip);
+        return ESP_ERR_NOT_FOUND;
+    }
+    return ESP_OK;
+}
+
+// Колбэк из задачи NimBLE. Только положить состояние под мьютекс:
+// работать здесь долго нельзя, это задача хоста.
+static void on_report(const ble_pad_state_t *state)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_pad = *state;
+    s_have_pad = true;
+    xSemaphoreGive(s_lock);
+}
+
+// Раскладка. Перенесена из config/gamepad_xbox.yaml ПО СМЫСЛУ, а не
+// по номерам: там оси SDL на стороне ПК, здесь сырой HID, и общего
+// у них нет ничего, кроме мёртвой зоны.
+//
+//   base  ← правый стик X, инверсия: стик влево → к max_us
+//   lift  ← правый стик Y, инверсия: стик вверх → к max_us
+//   reach ← левый стик Y,  инверсия: стик вперёд → к max_us
+//   grip  ← курки навстречу: LT открывает (к max_us),
+//                            RT закрывает (к min_us)
+//
+// Знак минус — это и есть invert: true из конфига. В ble_pad.c оси
+// нормированы по-SDL'овски (вправо и вниз положительные), поэтому
+// правило переносится один в один.
+static void apply(const ble_pad_state_t *pad, bool allow)
+{
+    if (!allow) {
+        // Разрешения нет — шлём нули, а не отклонение стиков. arm.c и сам
+        // обнулит скорости без подтверждения, но отправлять реальные
+        // значения в заведомо запрещённом состоянии незачем: один
+        // потерянный бит не должен превращаться в движение.
+        arm_set_velocity((size_t)s_base, 0.0f);
+        arm_set_velocity((size_t)s_lift, 0.0f);
+        arm_set_velocity((size_t)s_reach, 0.0f);
+        arm_set_velocity((size_t)s_grip, 0.0f);
+        return;
+    }
+
+    arm_hold_enable();
+
+    arm_set_velocity((size_t)s_base, -pad->rx);
+    arm_set_velocity((size_t)s_lift, -pad->ry);
+    arm_set_velocity((size_t)s_reach, -pad->ly);
+
+    // Оба курка зажаты — суммарно ноль, захват стоит. Это разумно.
+    float grip = pad->lt - pad->rt;
+    if (grip > 1.0f) {
+        grip = 1.0f;
+    } else if (grip < -1.0f) {
+        grip = -1.0f;
+    }
+    arm_set_velocity((size_t)s_grip, grip);
+}
+
+// Опрос RB: короткое нажатие взводит защёлку, удержание отдельного
+// нажатия — снимает. Зовётся каждый шаг задачи; состояние кнопки берётся
+// из последнего отчёта, а геймпад шлёт его и на нажатие, и на отпускание.
+static void rb_poll(bool pressed)
+{
+    const int64_t now_us = esp_timer_get_time();
+
+    if (!pressed) {
+        s_rb_held_since_us = 0;
+        return;
+    }
+
+    if (s_rb_held_since_us == 0) {
+        s_rb_held_since_us = now_us;
+        s_rb_press_was_latched = s_latched;
+        if (!s_latched) {
+            s_latched = true;
+            ESP_LOGW(TAG, "RB: аварийная остановка, перевзвод — "
+                          "отдельно нажать и держать RB");
+        }
+        return;
+    }
+
+    if (!s_rb_press_was_latched || !s_latched) {
+        return;
+    }
+    if ((now_us - s_rb_held_since_us) < (int64_t)BLE_LINK_REARM_MS * 1000) {
+        return;
+    }
+
+    // Отметку удержания не сбрасываем: пока RB не отпустят, условие выше
+    // не пропустит сюда снова. Взвести защёлку заново — только новым
+    // нажатием.
+    s_latched = false;
+    ESP_LOGW(TAG, "перевзвод, движение снова возможно");
+}
+
+static void ble_link_task(void *arg)
+{
+    (void)arg;
+
+    TickType_t last_wake = xTaskGetTickCount();
+    bool was_connected = false;
+
+    while (true) {
+        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(BLE_LINK_PERIOD_MS));
+
+        const bool connected = ble_pad_connected();
+
+        if (!connected) {
+            if (was_connected) {
+                was_connected = false;
+                // Вежливость, а не замена сторожу: рука встанет сразу,
+                // а не через ARM_COMMAND_TIMEOUT_MS. Сам сторож при этом
+                // всё равно сработает — команд скорости мы больше
+                // не шлём вовсе, и это правильный сигнал «источника нет».
+                arm_stop();
+                ESP_LOGW(TAG, "геймпад пропал, движение остановлено");
+            }
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            s_have_pad = false;
+            xSemaphoreGive(s_lock);
+            // Удержание RB через разрыв не тянется: после переподключения
+            // перевзвод начинается с нового нажатия.
+            s_rb_held_since_us = 0;
+            continue;
+        }
+
+        if (!was_connected) {
+            was_connected = true;
+            ESP_LOGI(TAG, "геймпад на связи");
+        }
+
+        ble_pad_state_t pad;
+        bool have;
+        xSemaphoreTake(s_lock, portMAX_DELAY);
+        pad = s_pad;
+        have = s_have_pad;
+        xSemaphoreGive(s_lock);
+
+        if (!have) {
+            // Подписка стоит, но геймпад ещё ни разу ничего не прислал.
+            // В покое он молчит, так что это нормальное состояние сразу
+            // после подключения — а не повод считать стики в центре
+            // и подтверждать разрешение. Первое же касание стика или
+            // кнопки пришлёт отчёт.
+            continue;
+        }
+
+        rb_poll(pad.stop);
+        apply(&pad, !s_latched);
+    }
+}
+
+esp_err_t ble_link_init(void)
+{
+    const esp_err_t err = resolve_joints();
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    s_lock = xSemaphoreCreateMutex();
+    if (s_lock == NULL) {
+        ESP_LOGE(TAG, "мьютекс не создался");
+        return ESP_ERR_NO_MEM;
+    }
+    memset(&s_pad, 0, sizeof(s_pad));
+    s_have_pad = false;
+    s_latched = false;
+    s_rb_held_since_us = 0;
+    s_rb_press_was_latched = false;
+
+    // Задачу поднимаем ДО стека: отчёты могут пойти сразу после подписки,
+    // и принимать их должно быть уже кому.
+    if (xTaskCreate(ble_link_task, "ble_link", BLE_LINK_TASK_STACK, NULL,
+                    BLE_LINK_TASK_PRIO, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "задача управления не запустилась");
+        return ESP_ERR_NO_MEM;
+    }
+
+    return ble_pad_init(on_report);
+}
+
+void ble_link_take_stats(ble_link_stats_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (s_lock == NULL) {
+        return;
+    }
+
+    ble_pad_stats_t pad;
+    ble_pad_take_stats(&pad);
+
+    out->connected = pad.connected && pad.subscribed;
+    out->reports = pad.reports;
+    out->bad = pad.bad;
+    out->drops = pad.drops;
+    out->latched = s_latched;
+}

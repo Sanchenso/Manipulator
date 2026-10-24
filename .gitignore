@@ -13,3 +13,34 @@ logs/
 # Рабочая записка для передачи контекста между сессиями.
 # Не документ проекта: пересказывает README, roadmap и CLAUDE.md и быстро устаревает.
 handoff.md
+
+# ESP-IDF: артефакты сборки и локальная конфигурация.
+# sdkconfig генерируется из sdkconfig.defaults, править надо defaults.
+firmware/build/
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
+firmware/dependencies.lock
+
+# Пароль точки доступа. Шаблон — firmware/main/net_secret.h.example.
+firmware/main/net_secret.h
+
+# То же для отдельного проекта разведки BLE (tools/ble_probe).
+tools/ble_probe/build/
+tools/ble_probe/sdkconfig
+tools/ble_probe/sdkconfig.old
+tools/ble_probe/managed_components/
+tools/ble_probe/dependencies.lock
+
+# Локальные настройки VS Code: абсолютные пути к ESP-IDF на конкретной машине.
+.vscode/
+
+# Модель MediaPipe для жестов (скачивается скриптом, ~8 МБ).
+models/
+
+# Прошивка T-Camera S3 как UVC-камеры (tools/tcam_uvc).
+tools/tcam_uvc/build/
+tools/tcam_uvc/sdkconfig
+tools/tcam_uvc/sdkconfig.old
+tools/tcam_uvc/managed_components/
+tools/tcam_uvc/dependencies.lock

@@ -1,4 +1,20 @@
-"""Главный цикл: геймпад -> суставы -> Maestro."""
+"""Главный цикл: геймпад -> приёмник команд.
+
+Приёмников два, и они принципиально разные.
+
+**USB (`arm.py`).** Предыдущий этап: ПК сам держит velocity-модель,
+интегрирует целевые позиции и шлёт их в Maestro через свой же драйвер.
+Maestro при этом висит на USB компьютера в режиме `USB Dual Port`.
+
+**Wi-Fi (`link.py`).** Текущий этап: Maestro висит на ESP32, а ПК —
+только пульт. Отсюда уходят сырые доли скорости, всё остальное —
+интегрирование, пределы суставов, ограничение скорости и остановка
+по молчанию — живёт в прошивке. Интегрировать ещё и здесь было бы
+ошибкой: пределы считались бы дважды и разъехались при первой правке.
+
+Старый путь не убран намеренно: он проверен на живом железе и служит
+эталоном, когда сетевой начнёт врать.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +25,7 @@ import time
 from . import config as config_loader
 from .arm import LOOP_HZ, Arm
 from .gamepad import Gamepad, GamepadUnavailable
+from .link import Link
 from .maestro import Maestro, MaestroError, describe_errors
 
 RECONNECT_INTERVAL_S = 1.0
@@ -19,6 +36,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Управление манипулятором с геймпада")
     parser.add_argument("--arm", default="arm_sg90", help="профиль манипулятора из config/")
     parser.add_argument("--gamepad", default="gamepad_xbox", help="раскладка из config/")
+    parser.add_argument(
+        "--link",
+        nargs="?",
+        const="link_esp32",
+        default=None,
+        metavar="ПРОФИЛЬ",
+        help="управлять по Wi-Fi через ESP32, а не Maestro по USB. "
+             "Без значения берётся профиль link_esp32 из config/",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -35,7 +61,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> int:
-    arm_cfg = config_loader.load(args.arm)
     pad_cfg = config_loader.load(args.gamepad)
 
     # Геймпад открываем первым: если его нет, до железа дело не дойдёт.
@@ -46,6 +71,60 @@ def run(args: argparse.Namespace) -> int:
         print(exc)
         return 1
     print(f"Геймпад: {pad.name}")
+
+    try:
+        if args.link:
+            return run_link(args, pad, pad_cfg)
+        return run_usb(args, pad)
+    finally:
+        pad.close()
+
+
+# -- Wi-Fi: пульт, вся механика в прошивке -----------------------------
+
+
+def run_link(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
+    if (pad_cfg.get("buttons") or {}).get("enable") is None:
+        print(
+            "Кнопка разрешения движения не назначена: в config/"
+            f"{args.gamepad}.yaml нет buttons.enable.\n"
+            "Без неё прошивка не получит подтверждения и не двинет руку.\n"
+            "Снять номер замером: python tools\\probe_gamepad.py --buttons"
+        )
+        return 1
+
+    link_cfg = config_loader.load(args.link)
+    link = Link(link_cfg)
+    link.open()
+
+    print(f"Канал: UDP {link.target}, {link.rate_hz:.0f} кадров/с")
+    print(
+        "ВНИМАНИЕ: пределы суставов, ограничение скорости и остановка "
+        "по молчанию живут в прошивке. Здесь их нет."
+    )
+    if args.home or args.dry_run:
+        print("Ключи --home и --dry-run в сетевом режиме не работают, пропущены.")
+
+    number = pad_cfg["buttons"]["enable"]
+    print(f"\nДЕРЖАТЬ кнопку {number} на геймпаде, чтобы рука ехала. "
+          f"Отпустил — встала.")
+    print("Ctrl+C — выход.\n")
+
+    try:
+        loop(link, pad, 1.0 / link.rate_hz)
+    except KeyboardInterrupt:
+        print("\nОстановлено с клавиатуры.")
+    finally:
+        link.close()
+        print("Последний кадр — нулевой, рука остановлена.")
+    return 0
+
+
+# -- USB: velocity-модель на ПК, этап 2 --------------------------------
+
+
+def run_usb(args: argparse.Namespace, pad: Gamepad) -> int:
+    arm_cfg = config_loader.load(args.arm)
 
     controller_cfg = arm_cfg["controller"]
     maestro = Maestro(
@@ -61,11 +140,11 @@ def run(args: argparse.Namespace) -> int:
             maestro.open()
         except MaestroError as exc:
             print(exc)
-            pad.close()
             return 1
         print(f"Maestro: {maestro.port_name}, {describe_errors(maestro.get_errors())}")
 
     arm = Arm.from_config(maestro, arm_cfg, dry_run=args.dry_run)
+    sink = LocalSink(arm)
 
     try:
         arm.sync_from_hardware()
@@ -92,20 +171,41 @@ def run(args: argparse.Namespace) -> int:
             arm.go_home()
 
         print("Старт. Ctrl+C — выход.\n")
-        loop(arm, pad, arm_cfg)
+        loop(sink, pad, 1 / LOOP_HZ)
     except KeyboardInterrupt:
         print("\nОстановлено с клавиатуры.")
     except MaestroError as exc:
         print(f"\nОшибка связи с Maestro: {exc}")
         return 1
     finally:
-        finish(arm, arm_cfg, maestro, pad, dry_run=args.dry_run)
+        finish(arm, arm_cfg, maestro, dry_run=args.dry_run)
 
     return 0
 
 
-def loop(arm: Arm, pad: Gamepad, arm_cfg: dict) -> None:
-    dt_nominal = 1 / LOOP_HZ
+class LocalSink:
+    """Приёмник для USB-пути: velocity-модель крутится здесь, в arm.py.
+
+    Кнопку разрешения этот путь НЕ требует — он старше её и проверен без неё
+    на живом железе. Асимметрия осознанная и записана в docs/roadmap.md;
+    сводить оба пути к одной модели разрешения имеет смысл заодно
+    с аппаратной аварийной остановкой, а не раньше.
+    """
+
+    def __init__(self, arm: Arm) -> None:
+        self.arm = arm
+
+    def send(self, commands: dict[str, float], enabled: bool, dt: float) -> None:
+        for name, ratio in commands.items():
+            if name in self.arm.joints and ratio:
+                self.arm.move(name, ratio, dt)
+        self.arm.commit()
+
+    def status_line(self) -> str:
+        return self.arm.status_line()
+
+
+def loop(sink, pad: Gamepad, dt_nominal: float) -> None:
     previous = time.monotonic()
     last_status = 0.0
     last_reconnect = 0.0
@@ -119,7 +219,8 @@ def loop(arm: Arm, pad: Gamepad, arm_cfg: dict) -> None:
         pad.pump()
 
         if not pad.connected:
-            # Ни одна скорость не применяется: манипулятор замирает там, где был.
+            # Ни одна скорость не применяется. В сетевом режиме кадры при этом
+            # перестают уходить вовсе, и прошивка останавливает руку сама.
             if not warned_disconnect:
                 print("\nСВЯЗЬ С ГЕЙМПАДОМ ПОТЕРЯНА — движение остановлено.")
                 warned_disconnect = True
@@ -134,20 +235,16 @@ def loop(arm: Arm, pad: Gamepad, arm_cfg: dict) -> None:
             time.sleep(dt_nominal)
             continue
 
-        commands = pad.read()
-        for name, ratio in commands.items():
-            if name in arm.joints and ratio:
-                arm.move(name, ratio, dt)
-        arm.commit()
+        sink.send(pad.read(), pad.enabled(), dt)
 
         if now - last_status >= STATUS_INTERVAL_S:
             last_status = now
-            print(f"\r{arm.status_line()}   ", end="", flush=True)
+            print(f"\r{sink.status_line()}   ", end="", flush=True)
 
         time.sleep(dt_nominal)
 
 
-def finish(arm: Arm, arm_cfg: dict, maestro: Maestro, pad: Gamepad, dry_run: bool) -> None:
+def finish(arm: Arm, arm_cfg: dict, maestro: Maestro, dry_run: bool) -> None:
     print()
     mode = arm_cfg.get("on_exit", "hold")
 
@@ -169,7 +266,6 @@ def finish(arm: Arm, arm_cfg: dict, maestro: Maestro, pad: Gamepad, dry_run: boo
         print(f"При завершении: {exc}")
     finally:
         maestro.close()
-        pad.close()
 
 
 def main(argv: list[str] | None = None) -> int:

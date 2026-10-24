@@ -1,3 +1,5 @@
 pyserial==3.5
 pygame==2.6.1
 PyYAML==6.0.3
+opencv-python==4.14.0.94   # только 4.x: в 5.0 на Windows не открываются камеры по индексу
+mediapipe==1.0.1

@@ -1,0 +1,61 @@
+# Разведка BLE. Минимум, нужный для роли HID-хоста.
+#
+# В git лежит только этот файл; сам sdkconfig генерируется из него,
+# как и в основной прошивке. Править надо здесь.
+
+CONFIG_IDF_TARGET="esp32"
+
+# NimBLE, а не Bluedroid. Геймпад Xbox Series X говорит по BLE, классический
+# BR/EDR ему не нужен, а NimBLE заметно меньше по флешу и RAM. В основной
+# прошивке место уже дефицитное (IRAM занят на 79 %), и мерить надо тот
+# стек, который реально поедет в бой.
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+
+# Роли. По делу нужны только central и observer: плата сама ищет геймпад
+# и сама к нему подключается, рекламировать ей нечего.
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
+
+# А вот peripheral и GATT-сервер включены ВЫНУЖДЕННО, и это не лишнее
+# место по недосмотру. Цепочка в ESP-IDF 5.5.4 такая:
+#
+#   nimble_hidh.c (хостовая половина!) целиком закрыт
+#     #if CONFIG_BT_NIMBLE_HID_SERVICE
+#   а эта опция лежит в меню «Services», которое
+#     depends on BT_NIMBLE_GATT_SERVER
+#   который, в свою очередь,
+#     depends on BT_NIMBLE_ROLE_PERIPHERAL
+#
+# То есть чтобы собрать HID-ХОСТ, приходится тянуть и серверную сторону.
+# Выключишь peripheral — опция HID_SERVICE просто исчезнет из sdkconfig
+# (не «is not set», а исчезнет), и линковка упадёт на undefined reference
+# к esp_ble_hidh_init. Симптом с причиной никак не связан на вид.
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_GATT_SERVER=y
+CONFIG_BT_NIMBLE_HID_SERVICE=y
+
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
+
+# Привязка и шифрование. Xbox не отдаёт отчёты по незашифрованному
+# соединению, поэтому это не опция, а условие работы.
+CONFIG_BT_NIMBLE_SM_LEGACY=y
+CONFIG_BT_NIMBLE_SM_SC=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
+# Раздел приложения по умолчанию — 1 МБ, и BLE-стек в него может не влезть.
+# Берём большой одноприложенческий раздел. Это же решение, скорее всего,
+# понадобится и основной прошивке, когда BLE поедет туда.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# Потолок логирования — DEBUG, а уровень по умолчанию остаётся INFO.
+# Это не «включить всё»: вызовы ESP_LOGD перестают вырезаться компилятором,
+# но молчат, пока конкретный тег не поднимут через esp_log_level_set().
+#
+# Нужно потому, что esp_hid прячет на уровне DEBUG ровно те две строки,
+# без которых отладка превращается в гадание: «Wrong protocol mode,
+# dropping notification» и результат записи в CCC-дескриптор.
+CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
