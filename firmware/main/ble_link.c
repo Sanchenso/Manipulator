@@ -85,7 +85,8 @@ static void on_report(const ble_pad_state_t *state)
 // по номерам: там оси SDL на стороне ПК, здесь сырой HID, и общего
 // у них нет ничего, кроме мёртвой зоны.
 //
-//   base  ← правый стик X, инверсия: стик влево → к max_us
+//   base  ← правый стик X, без инверсии: стик вправо → к max_us, на
+//           MG946R это поворот вправо (стенд, 24.10.2026)
 //   lift  ← правый стик Y, инверсия: стик вверх → к max_us
 //   reach ← левый стик Y,  инверсия: стик вперёд → к max_us
 //   grip  ← курки навстречу: LT открывает (к max_us),
@@ -110,7 +111,7 @@ static void apply(const ble_pad_state_t *pad, bool allow)
 
     arm_hold_enable();
 
-    arm_set_velocity((size_t)s_base, -pad->rx);
+    arm_set_velocity((size_t)s_base, pad->rx);
     arm_set_velocity((size_t)s_lift, -pad->ry);
     arm_set_velocity((size_t)s_reach, -pad->ly);
 

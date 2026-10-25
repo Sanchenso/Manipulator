@@ -2,18 +2,18 @@
 
 Приёмников два, и они принципиально разные.
 
-**USB (`arm.py`).** Предыдущий этап: ПК сам держит velocity-модель,
-интегрирует целевые позиции и шлёт их в Maestro через свой же драйвер.
-Maestro при этом висит на USB компьютера в режиме `USB Dual Port`.
+**USB (`arm.py`).** ПК сам держит модель движения, интегрирует цели и шлёт
+их в Maestro через свой драйвер. Maestro при этом висит на USB компьютера
+в режиме `USB Dual Port`: в `UART, fixed baud rate` командный порт USB
+молчит (проверено 24.10.2026). С 24.10.2026 это стенд подбора профиля
+движения (шаг 0 этапа 10): шаг цикла повторяет прошивку — рабочая точка,
+рампа, связанная область, — а крестовина меняет профиль на ходу.
 
-**Wi-Fi (`link.py`).** Текущий этап: Maestro висит на ESP32, а ПК —
-только пульт. Отсюда уходят сырые доли скорости, всё остальное —
-интегрирование, пределы суставов, ограничение скорости и остановка
-по молчанию — живёт в прошивке. Интегрировать ещё и здесь было бы
-ошибкой: пределы считались бы дважды и разъехались при первой правке.
-
-Старый путь не убран намеренно: он проверен на живом железе и служит
-эталоном, когда сетевой начнёт врать.
+**Wi-Fi (`link.py`).** Maestro висит на ESP32, а ПК — только пульт. Отсюда
+уходят сырые доли скорости, всё остальное — интегрирование, пределы суставов,
+ограничение скорости и остановка по молчанию — живёт в прошивке.
+Интегрировать ещё и здесь было бы ошибкой: пределы считались бы дважды
+и разъехались при первой правке.
 """
 
 from __future__ import annotations
@@ -23,13 +23,17 @@ import sys
 import time
 
 from . import config as config_loader
-from .arm import LOOP_HZ, Arm
+from .arm import LOOP_HZ, MAX_DT_S, Arm
 from .gamepad import Gamepad, GamepadUnavailable
 from .link import Link
 from .maestro import Maestro, MaestroError, describe_errors
+from .session import LoopStats, Param, SessionLog, Tuner
 
 RECONNECT_INTERVAL_S = 1.0
 STATUS_INTERVAL_S = 0.1
+
+# Шаг подстройки скоростей крестовиной: одно нажатие — ±15 %.
+SPEED_STEP = 1.15
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -57,6 +61,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="перед началом медленно увести манипулятор в домашнюю позу "
              "(по умолчанию стартуем из текущего положения, ничего не двигая)",
     )
+    parser.add_argument(
+        "--only",
+        metavar="СУСТАВЫ",
+        help="двигать только эти суставы, через запятую (например base,grip); "
+             "остальные стоят. Только путь по USB",
+    )
+    parser.add_argument(
+        "--joint-mode",
+        action="store_true",
+        help="lift и reach — серво напрямую, а не рабочая точка "
+             "(как ARM_CARTESIAN 0 в прошивке). Только путь по USB",
+    )
+    parser.add_argument(
+        "--no-log",
+        action="store_true",
+        help="не писать лог сеанса в logs/. Только путь по USB",
+    )
     return parser.parse_args(argv)
 
 
@@ -75,7 +96,7 @@ def run(args: argparse.Namespace) -> int:
     try:
         if args.link:
             return run_link(args, pad, pad_cfg)
-        return run_usb(args, pad)
+        return run_usb(args, pad, pad_cfg)
     finally:
         pad.close()
 
@@ -102,8 +123,9 @@ def run_link(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
         "ВНИМАНИЕ: пределы суставов, ограничение скорости и остановка "
         "по молчанию живут в прошивке. Здесь их нет."
     )
-    if args.home or args.dry_run:
-        print("Ключи --home и --dry-run в сетевом режиме не работают, пропущены.")
+    if args.home or args.dry_run or args.only or args.joint_mode:
+        print("Ключи --home, --dry-run, --only и --joint-mode в сетевом режиме "
+              "не работают, пропущены.")
 
     number = pad_cfg["buttons"]["enable"]
     print(f"\nДЕРЖАТЬ кнопку {number} на геймпаде, чтобы рука ехала. "
@@ -120,91 +142,6 @@ def run_link(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
     return 0
 
 
-# -- USB: velocity-модель на ПК, этап 2 --------------------------------
-
-
-def run_usb(args: argparse.Namespace, pad: Gamepad) -> int:
-    arm_cfg = config_loader.load(args.arm)
-
-    controller_cfg = arm_cfg["controller"]
-    maestro = Maestro(
-        controller_cfg["port"],
-        controller_cfg.get("baudrate", 9600),
-        controller_cfg.get("timeout_s", 0.5),
-    )
-
-    if args.dry_run:
-        print("Режим --dry-run: Maestro не открывается, движения не будет.")
-    else:
-        try:
-            maestro.open()
-        except MaestroError as exc:
-            print(exc)
-            return 1
-        print(f"Maestro: {maestro.port_name}, {describe_errors(maestro.get_errors())}")
-
-    arm = Arm.from_config(maestro, arm_cfg, dry_run=args.dry_run)
-    sink = LocalSink(arm)
-
-    try:
-        arm.sync_from_hardware()
-
-        limits = arm_cfg.get("maestro_limits", {})
-        if limits.get("apply_on_start"):
-            applied = arm.apply_maestro_limits(
-                limits.get("headroom", 1.5), limits.get("ramp_time_s", 0.25)
-            )
-            summary = ", ".join(
-                f"{name}: speed={speed} accel={accel}"
-                for name, (speed, accel) in applied.items()
-            )
-            print(f"Ограничения Maestro — {summary}")
-        else:
-            print(
-                "ВНИМАНИЕ: ограничения скорости в Maestro не заданы "
-                "(maestro_limits.apply_on_start = false). "
-                "Скорость ограничена только этой программой."
-            )
-
-        if args.home:
-            print("Уход в домашнюю позу...")
-            arm.go_home()
-
-        print("Старт. Ctrl+C — выход.\n")
-        loop(sink, pad, 1 / LOOP_HZ)
-    except KeyboardInterrupt:
-        print("\nОстановлено с клавиатуры.")
-    except MaestroError as exc:
-        print(f"\nОшибка связи с Maestro: {exc}")
-        return 1
-    finally:
-        finish(arm, arm_cfg, maestro, dry_run=args.dry_run)
-
-    return 0
-
-
-class LocalSink:
-    """Приёмник для USB-пути: velocity-модель крутится здесь, в arm.py.
-
-    Кнопку разрешения этот путь НЕ требует — он старше её и проверен без неё
-    на живом железе. Асимметрия осознанная и записана в docs/roadmap.md;
-    сводить оба пути к одной модели разрешения имеет смысл заодно
-    с аппаратной аварийной остановкой, а не раньше.
-    """
-
-    def __init__(self, arm: Arm) -> None:
-        self.arm = arm
-
-    def send(self, commands: dict[str, float], enabled: bool, dt: float) -> None:
-        for name, ratio in commands.items():
-            if name in self.arm.joints and ratio:
-                self.arm.move(name, ratio, dt)
-        self.arm.commit()
-
-    def status_line(self) -> str:
-        return self.arm.status_line()
-
-
 def loop(sink, pad: Gamepad, dt_nominal: float) -> None:
     previous = time.monotonic()
     last_status = 0.0
@@ -219,8 +156,7 @@ def loop(sink, pad: Gamepad, dt_nominal: float) -> None:
         pad.pump()
 
         if not pad.connected:
-            # Ни одна скорость не применяется. В сетевом режиме кадры при этом
-            # перестают уходить вовсе, и прошивка останавливает руку сама.
+            # Кадры перестают уходить вовсе, и прошивка останавливает руку сама.
             if not warned_disconnect:
                 print("\nСВЯЗЬ С ГЕЙМПАДОМ ПОТЕРЯНА — движение остановлено.")
                 warned_disconnect = True
@@ -244,8 +180,310 @@ def loop(sink, pad: Gamepad, dt_nominal: float) -> None:
         time.sleep(dt_nominal)
 
 
+# -- USB: модель движения на ПК, стенд шага 0 --------------------------
+
+
+def run_usb(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
+    """Путь по USB.
+
+    Кнопку разрешения этот путь НЕ требует — как и боевой BLE-путь с 29.09.2026:
+    отпущенные стики означают «стой», потеря геймпада останавливает руку.
+    """
+    arm_cfg = config_loader.load(args.arm)
+
+    controller_cfg = arm_cfg["controller"]
+    maestro = Maestro(
+        controller_cfg["port"],
+        controller_cfg.get("baudrate", 9600),
+        controller_cfg.get("timeout_s", 0.5),
+    )
+
+    errors_text = "не проверялись (--dry-run)"
+    if args.dry_run:
+        print("Режим --dry-run: Maestro не открывается, движения не будет.")
+    else:
+        try:
+            maestro.open()
+            errors_text = describe_errors(maestro.get_errors())
+        except MaestroError as exc:
+            print(exc)
+            print(
+                "Если порт открылся, а ответа нет — Maestro скорее всего в режиме "
+                "«UART, fixed baud rate», в котором она работает с ESP32: командный "
+                "порт USB в нём молчит. Для этого пути — Control Center → Serial "
+                "Settings → USB Dual Port, а перед возвратом к ESP32 — обратно."
+            )
+            maestro.close()
+            return 1
+        print(f"Maestro: {maestro.port_name}, {errors_text}")
+
+    arm = Arm.from_config(maestro, arm_cfg, dry_run=args.dry_run, cartesian=not args.joint_mode)
+
+    only = None
+    if args.only:
+        only = {name.strip() for name in args.only.split(",") if name.strip()}
+        unknown = only - set(arm.joints)
+        if unknown:
+            print(f"--only: нет таких суставов: {', '.join(sorted(unknown))}. "
+                  f"Есть: {', '.join(arm.joints)}")
+            maestro.close()
+            return 1
+
+    stats = LoopStats()
+    tuner: Tuner | None = None
+    log: SessionLog | None = None
+    try:
+        arm.sync_from_hardware()
+
+        limits = arm_cfg.get("maestro_limits", {})
+        if limits.get("apply_on_start"):
+            applied = arm.apply_maestro_limits(
+                limits.get("headroom", 1.5), limits.get("ramp_time_s", 0.0)
+            )
+            summary = ", ".join(
+                f"{name}: speed={speed} accel={accel}"
+                for name, (speed, accel) in applied.items()
+            )
+            print(f"Ограничения Maestro — {summary}")
+        else:
+            print(
+                "ВНИМАНИЕ: ограничения скорости в Maestro не заданы "
+                "(maestro_limits.apply_on_start = false). "
+                "Скорость ограничена только этой программой."
+            )
+
+        roundtrip = "" if args.dry_run else f"{measure_roundtrip(arm):.2f}"
+        if roundtrip:
+            print(f"Get Position по USB: {roundtrip} мс на запрос")
+
+        if args.home:
+            print("Уход в домашнюю позу...")
+            arm.go_home()
+
+        tuner = Tuner(profile_params(arm, pad))
+        if not args.no_log:
+            log = open_log(arm, pad_cfg, tuner, args, only, errors_text, roundtrip)
+
+        print_controls(arm, only)
+        usb_loop(arm, pad, tuner, log, only, stats)
+    except KeyboardInterrupt:
+        print("\nОстановлено с клавиатуры.")
+    except MaestroError as exc:
+        print(f"\nОшибка связи с Maestro: {exc}")
+        return 1
+    finally:
+        print()
+        for line in stats.lines(LOOP_HZ):
+            print(line)
+        if tuner is not None:
+            print("Профиль на конец сеанса (куда переносить):")
+            for line in tuner.summary():
+                print(line)
+        if log is not None:
+            log.close()
+            print(f"Лог: {log.path}")
+        finish(arm, arm_cfg, maestro, dry_run=args.dry_run)
+
+    return 0
+
+
+def measure_roundtrip(arm: Arm, count: int = 20) -> float:
+    """Сколько стоит один Get Position по USB, мс: от этого зависит, сколько
+    каналов можно опросить за шаг цикла."""
+    channel = next(iter(arm.joints.values())).channel
+    start = time.perf_counter()
+    for _ in range(count):
+        arm.maestro.get_position_us(channel)
+    return (time.perf_counter() - start) / count * 1000
+
+
+def profile_params(arm: Arm, pad: Gamepad) -> list[Param]:
+    """Что крутит крестовина. Пределы — около паспортной скорости серв без
+    нагрузки: выше настройка теряет смысл, а не безопасность."""
+
+    def speed(names: list[str], lo: float, hi: float, where: str) -> Param:
+        def set_speed(value: float) -> None:
+            for name in names:
+                arm.set_max_speed(name, value)
+
+        return Param(
+            key="/".join(n[0] for n in names) if len(names) > 1 else names[0],
+            get=lambda: arm.joints[names[0]].max_speed_us_per_s,
+            set=set_speed,
+            lo=lo, hi=hi, step=SPEED_STEP, mul=True, fmt=".0f",
+            where=where,
+        )
+
+    def set_tool(value: float) -> None:
+        arm.tool_speed_mm_s = value
+
+    def set_ramp(value: float) -> None:
+        arm.ratio_ramp_s = value
+
+    def set_expo(value: float) -> None:
+        pad.expo = value
+
+    params = [speed(["base"], 100, 4000,
+                    "max_speed_us_per_s base: joints.c и arm_sg90.yaml")]
+    if arm.cartesian:
+        params.append(Param(
+            key="tool", get=lambda: arm.tool_speed_mm_s, set=set_tool,
+            lo=20, hi=600, step=SPEED_STEP, mul=True, fmt=".0f",
+            where="KIN_TOOL_SPEED_MM_S (kin.h) и kinematics.tool_speed_mm_s",
+        ))
+    params += [
+        speed(["lift", "reach"], 100, 4000,
+              "max_speed_us_per_s lift и reach: joints.c и arm_sg90.yaml"),
+        speed(["grip"], 100, 5000,
+              "max_speed_us_per_s grip: joints.c и arm_sg90.yaml"),
+        Param(
+            key="ramp", get=lambda: arm.ratio_ramp_s, set=set_ramp,
+            lo=0.0, hi=0.4, step=0.01, mul=False, fmt=".2f",
+            where="ARM_RATIO_RAMP_S (arm.h) и maestro_limits.ratio_ramp_s",
+        ),
+        Param(
+            key="expo", get=lambda: pad.expo, set=set_expo,
+            lo=1.0, hi=3.0, step=0.1, mul=False, fmt=".1f",
+            where="expo в gamepad_xbox.yaml; на шаге 2 — в ble_link.c",
+        ),
+    ]
+    return params
+
+
+def open_log(
+    arm: Arm,
+    pad_cfg: dict,
+    tuner: Tuner,
+    args: argparse.Namespace,
+    only: set[str] | None,
+    errors_text: str,
+    roundtrip: str,
+) -> SessionLog:
+    deadzones = {name: spec.get("deadzone", 0.0) for name, spec in pad_cfg["axes"].items()}
+    deadzones["grip"] = pad_cfg["grip"].get("deadzone", 0.0)
+    header = {
+        "путь": "USB, стенд шага 0" + (" (--dry-run)" if args.dry_run else ""),
+        "режим": "рабочая точка" if arm.cartesian else "суставы",
+        "только": ",".join(sorted(only)) if only else "все",
+        "цикл_гц": LOOP_HZ,
+        "maestro": f"{arm.maestro.port_name}, {errors_text}, потолок ×{arm.headroom}",
+        "get_position_мс": roundtrip or "-",
+        "профиль": ", ".join(f"{p.key}={p.text()}" for p in tuner.params),
+        "мёртвая_зона": ", ".join(f"{k}={v}" for k, v in deadzones.items()),
+        "колонки": "cmd — доля от пульта, eff — после рампы, tgt — цель мкс, "
+                   "pos — выход Maestro, мкс (ширина импульса, не вал); "
+                   "wall — чей шаг урезан пределом (в режиме точки lift и reach "
+                   "вместе: ящик или область lift/reach)",
+    }
+    columns = ["t_s", "period_ms", "work_ms"]
+    for name in arm.joints:
+        columns += [f"cmd_{name}", f"eff_{name}", f"tgt_{name}"]
+    columns += ["r_mm", "z_mm", "wall"]
+    columns += [f"pos_{name}" for name in arm.joints]
+    columns += ["event"]
+    return SessionLog("usb", header, columns)
+
+
+def print_controls(arm: Arm, only: set[str] | None) -> None:
+    if arm.cartesian:
+        print("Правый стик: ←/→ база, ↑/↓ точка вверх/вниз. "
+              "Левый стик ↑/↓: точка дальше/ближе. LT/RT — захват.")
+    else:
+        print("Правый стик: ←/→ база, ↑/↓ lift. Левый стик ↑/↓: reach. "
+              "LT/RT — захват.")
+    if only:
+        print(f"Двигаются только: {', '.join(sorted(only))}.")
+    print("Крестовина: ←/→ — параметр, ↑/↓ — больше/меньше (±15 %).")
+    print("Рука едет сразу, кнопку держать не надо. Ctrl+C — выход.\n")
+
+
+def usb_loop(
+    arm: Arm,
+    pad: Gamepad,
+    tuner: Tuner,
+    log: SessionLog | None,
+    only: set[str] | None,
+    stats: LoopStats,
+) -> None:
+    period = 1.0 / LOOP_HZ
+    start = time.perf_counter()
+    previous = start
+    next_tick = start
+    last_status = 0.0
+    last_reconnect = 0.0
+    warned_disconnect = False
+
+    while True:
+        now = time.perf_counter()
+        period_s = now - previous
+        previous = now
+        dt = min(period_s, MAX_DT_S)
+        event = ""
+
+        pad.pump()
+        if pad.connected:
+            commands = pad.read()
+            if only is not None:
+                commands = {name: value for name, value in commands.items() if name in only}
+            event = tuner.poll(pad.hat())
+        else:
+            commands = {}
+            if not warned_disconnect:
+                arm.stop()
+                print("\nСВЯЗЬ С ГЕЙМПАДОМ ПОТЕРЯНА — движение остановлено.")
+                warned_disconnect = True
+                event = "геймпад пропал"
+            if now - last_reconnect >= RECONNECT_INTERVAL_S:
+                last_reconnect = now
+                try:
+                    pad.open()
+                    print("Геймпад снова на связи.")
+                    warned_disconnect = False
+                    event = "геймпад вернулся"
+                except GamepadUnavailable:
+                    pass
+
+        arm.step(commands, dt)
+        arm.commit()
+
+        # Выход Maestro по всем суставам: запрос с ответом по USB стоит ~0.15 мс
+        # (замер 24.10.2026), четыре влезают в шаг 10 мс с запасом.
+        positions = [""] * len(arm.joints)
+        if not arm.dry_run:
+            positions = [f"{arm.maestro.get_position_us(j.channel):.2f}"
+                         for j in arm.joints.values()]
+
+        work_s = time.perf_counter() - now
+        stats.add(period_s, work_s)
+
+        if log is not None:
+            row: list[object] = [f"{now - start:.4f}", f"{period_s * 1000:.2f}",
+                                 f"{work_s * 1000:.2f}"]
+            for joint in arm.joints.values():
+                # + 0.0 превращает -0.0 (стик в мёртвой зоне с инверсией) в 0.0.
+                row += [f"{joint.ratio + 0.0:.3f}", f"{joint.eff + 0.0:.3f}",
+                        f"{joint.target_us:.2f}"]
+            point = arm.tool_point()
+            row += [f"{point[0]:.1f}", f"{point[1]:.1f}"] if point else ["", ""]
+            wall = "".join(j.name[0].upper() for j in arm.joints.values() if j.blocked)
+            row += [wall, *positions, event]
+            log.row(row)
+
+        if now - last_status >= STATUS_INTERVAL_S:
+            last_status = now
+            print(f"\r{tuner.status_line()} | {arm.status_line()}   ", end="", flush=True)
+
+        # Шаг по расписанию, а не «работа + сон»: иначе период плыл бы
+        # вместе с временем работы.
+        next_tick += period
+        delay = next_tick - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_tick = time.perf_counter()   # отстали — догонять пачкой нельзя
+
+
 def finish(arm: Arm, arm_cfg: dict, maestro: Maestro, dry_run: bool) -> None:
-    print()
     mode = arm_cfg.get("on_exit", "hold")
 
     try:

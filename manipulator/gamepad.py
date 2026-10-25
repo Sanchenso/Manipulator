@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import pygame
@@ -33,6 +34,8 @@ class Gamepad:
         self.stick: pygame.joystick.Joystick | None = None
         self.name = ""
         self.connected = False
+        # Кривая отклика стиков, меняется на ходу (стенд шага 0, крестовина).
+        self.expo = float(cfg.get("expo", 1.0))
         # Про какие оси уже ругались. Жаловаться каждый круг цикла нельзя:
         # 50 раз в секунду — это не диагностика, а забитый экран.
         self._warned_axes: set[int] = set()
@@ -107,6 +110,10 @@ class Gamepad:
         for name, spec in self.cfg["axes"].items():
             value = self._axis(spec["axis"])
             value = _apply_deadzone(value, spec.get("deadzone", 0.0))
+            # Кривая отклика после мёртвой зоны: малое отклонение даёт ещё
+            # меньшую скорость — точнее у цели, — а полный ход остаётся полным.
+            # Та же формула, что `expo` у жестов.
+            value = math.copysign(abs(value) ** self.expo, value)
             if spec.get("invert", False):
                 value = -value
             result[name] = value
@@ -134,6 +141,12 @@ class Gamepad:
         if number >= self.stick.get_numbuttons():
             return False
         return bool(self.stick.get_button(number))
+
+    def hat(self) -> tuple[int, int]:
+        """Крестовина: (x, y), вправо и вверх — +1. Нет её — (0, 0)."""
+        if not self.connected or self.stick is None or self.stick.get_numhats() == 0:
+            return (0, 0)
+        return self.stick.get_hat(0)
 
     def _read_grip(self) -> float:
         """Захват: два курка навстречу друг другу.
