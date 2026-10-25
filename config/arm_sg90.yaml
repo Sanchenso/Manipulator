@@ -37,14 +37,16 @@ joints:
     channel: 3
     description: подъём крана (левый сервопривод)
     min_us: 1200        # DS3218
-    max_us: 2000
+    max_us: 2250        # расширено по замеру 24–26.10.2026: свободно при reach 1100…2000
     home_us: 1530
     max_speed_us_per_s: 600   # подобрать экспериментально
 
   reach:
     channel: 4
     description: вылет крана от центра (правый сервопривод)
-    min_us: 704         # DS3218
+    min_us: 1050        # DS3218. Сужено с 704 по замеру 24–26.10.2026: ниже
+                        # захват перестаёт быть параллелен столу. С отступом
+                        # safety_margin_us — 1070, первая строка envelope_lr
     max_us: 2208
     home_us: 1463
     max_speed_us_per_s: 600   # подобрать экспериментально
@@ -89,32 +91,38 @@ on_exit: hold
 # Связанная область lift/reach: внутри «ящика» min/max суставов рука режется
 # ещё и по ней. Для каждого reach_us — допустимый отрезок lift_us, между
 # строками линейная интерполяция. ДУБЛЬ LR_ENVELOPE из firmware/main/joints.c.
-# Замер 30.09.2026 (docs/calibration_lr.md). 1200 и 2000 у lift — пределы
-# ящика, не найденная механика. Путь по USB (manipulator/kin.py) применяет
-# её так же, как прошивка (с 24.10.2026).
+# Замер 24–26.10.2026, проходы 1–2 tools/calib_points.py (docs/calibration_lr.md).
+# Граница — первое из трёх: звенья касаются, серва гудит, захват перестаёт
+# быть параллелен столу. Низ почти везде задаёт наклон захвата. 2250 у lift —
+# предел ящика. Вне таблицы область не ограничивает, поэтому первая строка
+# совпадает с нижним пределом reach с отступом (1050 + 20). Путь по USB
+# (manipulator/kin.py) применяет её так же, как прошивка (с 24.10.2026).
 envelope_lr:
-  - {reach_us:  704, lift_lo_us: 2000, lift_hi_us: 2000}   # фактически упор, ток 900 мА
-  - {reach_us:  950, lift_lo_us: 1950, lift_hi_us: 2000}
-  - {reach_us: 1200, lift_lo_us: 1677, lift_hi_us: 1910}
-  - {reach_us: 1509, lift_lo_us: 1400, lift_hi_us: 1922}
-  - {reach_us: 1700, lift_lo_us: 1200, lift_hi_us: 1926}
-  - {reach_us: 1950, lift_lo_us: 1227, lift_hi_us: 1900}
-  - {reach_us: 2208, lift_lo_us: 1200, lift_hi_us: 2000}
+  - {reach_us: 1070, lift_lo_us: 1980, lift_hi_us: 2020}   # верх снят при reach 1050
+  - {reach_us: 1100, lift_lo_us: 1947, lift_hi_us: 2250}   # низ — интерполяция 1070…1350
+  - {reach_us: 1350, lift_lo_us: 1670, lift_hi_us: 2250}
+  - {reach_us: 1450, lift_lo_us: 1450, lift_hi_us: 2250}
+  - {reach_us: 1650, lift_lo_us: 1300, lift_hi_us: 2250}   # низ из прохода 1, не перепроверен
+  - {reach_us: 1850, lift_lo_us: 1350, lift_hi_us: 2250}
+  - {reach_us: 2000, lift_lo_us: 1300, lift_hi_us: 2250}
+  - {reach_us: 2150, lift_lo_us: 1350, lift_hi_us: 2050}
+  - {reach_us: 2200, lift_lo_us: 1300, lift_hi_us: 2000}   # низ — губки на столе (проход 3)
 
 # Кинематика рабочей точки (lift, reach) -> (r, z), мм. ДУБЛЬ kin.h из
-# firmware/main. Подгонка tools/fit_kinematics.py по замеру 30.09.2026.
+# firmware/main. Подгонка tools/fit_kinematics.py по замеру 24–26.10.2026
+# (29 точек, 7.9 мм среднеквадратичная, «без одной» 9.1 мм).
 #   a = a0 + a1*(lift-1500);  b = b0 + b2*(reach-1500)   (рад, мкс)
 #   r = r0 + L1*cos a + L2*cos b;  z = z0 + L1*sin a + L2*sin b
 # Путь по USB (manipulator/kin.py) применяет её так же, как прошивка.
 kinematics:
-  r0_mm: 40.875
-  z0_mm: -13.792
-  l1_mm: 146.7
-  l2_mm: 230.17
-  a0_rad: -0.82279
-  a1_rad_per_us: 0.0013827
-  b0_rad: 1.3517
-  b2_rad_per_us: -0.00081005
+  r0_mm: 72.904
+  z0_mm: 80.651
+  l1_mm: 163.94
+  l2_mm: 140.39
+  a0_rad: -0.81209
+  a1_rad_per_us: 0.0014042
+  b0_rad: 1.5948
+  b2_rad_per_us: -0.0015642
   tool_speed_mm_s: 150     # при доле скорости 1.0 (ARM_CARTESIAN в arm.h)
 
 # Рабочая область позиционного режима жестов (кадр v2, docs/gestures.md).
@@ -128,16 +136,16 @@ kinematics:
 workspace:
   r_min_mm: 200
   r_max_mm: 310
-  rows:
-    - {r_mm: 200, z_lo_mm: 68, z_hi_mm: 169}
-    - {r_mm: 210, z_lo_mm: 64, z_hi_mm: 167}
-    - {r_mm: 220, z_lo_mm: 58, z_hi_mm: 165}
-    - {r_mm: 230, z_lo_mm: 54, z_hi_mm: 163}
-    - {r_mm: 240, z_lo_mm: 46, z_hi_mm: 161}
-    - {r_mm: 250, z_lo_mm: 38, z_hi_mm: 157}
-    - {r_mm: 260, z_lo_mm: 32, z_hi_mm: 153}
-    - {r_mm: 270, z_lo_mm: 38, z_hi_mm: 147}
-    - {r_mm: 280, z_lo_mm: 46, z_hi_mm: 141}
-    - {r_mm: 290, z_lo_mm: 54, z_hi_mm: 133}
-    - {r_mm: 300, z_lo_mm: 64, z_hi_mm: 129}
-    - {r_mm: 310, z_lo_mm: 78, z_hi_mm: 127}
+  rows:   # пересчитано 26.10.2026 под замер 24–26.10
+    - {r_mm: 200, z_lo_mm: 80, z_hi_mm: 237}
+    - {r_mm: 210, z_lo_mm: 80, z_hi_mm: 241}
+    - {r_mm: 220, z_lo_mm: 78, z_hi_mm: 243}
+    - {r_mm: 230, z_lo_mm: 76, z_hi_mm: 245}
+    - {r_mm: 240, z_lo_mm: 72, z_hi_mm: 245}
+    - {r_mm: 250, z_lo_mm: 62, z_hi_mm: 243}
+    - {r_mm: 260, z_lo_mm: 46, z_hi_mm: 239}
+    - {r_mm: 270, z_lo_mm: 40, z_hi_mm: 237}
+    - {r_mm: 280, z_lo_mm: 34, z_hi_mm: 231}
+    - {r_mm: 290, z_lo_mm: 36, z_hi_mm: 227}
+    - {r_mm: 300, z_lo_mm: 46, z_hi_mm: 219}
+    - {r_mm: 310, z_lo_mm: 58, z_hi_mm: 213}

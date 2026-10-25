@@ -26,14 +26,15 @@ const joint_t JOINTS[] = {
         .name = "lift",
         .channel = MAESTRO_CH_LIFT,
         .min_us = 1200,     // DS3218
-        .max_us = 2000,
+        .max_us = 2250,     // расширено по замеру 24–26.10.2026
         .home_us = 1530,
         .max_speed_us_per_s = 600,
     },
     {
         .name = "reach",
         .channel = MAESTRO_CH_REACH,
-        .min_us = 704,      // DS3218
+        .min_us = 1050,     // DS3218. Сужено с 704 (замер 24–26.10.2026): ниже
+                            // захват перестаёт быть параллелен столу
         .max_us = 2208,
         .home_us = 1463,
         .max_speed_us_per_s = 600,
@@ -50,20 +51,21 @@ const joint_t JOINTS[] = {
 
 const size_t JOINT_COUNT = sizeof(JOINTS) / sizeof(JOINTS[0]);
 
-// Замер 30.09.2026, docs/calibration_lr.md. Значения 1200 и 2000 у lift —
-// пределы «ящика», а не найденная механика; реальная граница может быть дальше.
-// На reach 704 свободна одна точка (lift 2000, ток серв 900 мА), в безопасном
-// «ящике» (до 1980) её нет: reach около 700..800 фактически недоступен.
-// При reach 1509 нижний lift теперь 1400 (раньше было наблюдение «ниже 1500
-// клинит») — проверить при первом прогоне на малой скорости.
+// Замер 24–26.10.2026, проходы 1–2 tools/calib_points.py, docs/calibration_lr.md.
+// Граница — первое из трёх: звенья касаются, серва гудит, захват перестаёт быть
+// параллелен столу. Низ почти везде задаёт наклон захвата. 2250 у lift — предел
+// «ящика». Вне таблицы область не ограничивает, поэтому первая строка совпадает
+// с безопасным минимумом reach (1050 + JOINT_SAFETY_MARGIN_US).
 const envelope_pt_t LR_ENVELOPE[] = {
-    { .reach_us =  704, .lift_lo_us = 2000, .lift_hi_us = 2000 },
-    { .reach_us =  950, .lift_lo_us = 1950, .lift_hi_us = 2000 },
-    { .reach_us = 1200, .lift_lo_us = 1677, .lift_hi_us = 1910 },
-    { .reach_us = 1509, .lift_lo_us = 1400, .lift_hi_us = 1922 },
-    { .reach_us = 1700, .lift_lo_us = 1200, .lift_hi_us = 1926 },
-    { .reach_us = 1950, .lift_lo_us = 1227, .lift_hi_us = 1900 },
-    { .reach_us = 2208, .lift_lo_us = 1200, .lift_hi_us = 2000 },
+    { .reach_us = 1070, .lift_lo_us = 1980, .lift_hi_us = 2020 },   // верх снят при reach 1050
+    { .reach_us = 1100, .lift_lo_us = 1947, .lift_hi_us = 2250 },   // низ — интерполяция 1070..1350
+    { .reach_us = 1350, .lift_lo_us = 1670, .lift_hi_us = 2250 },
+    { .reach_us = 1450, .lift_lo_us = 1450, .lift_hi_us = 2250 },
+    { .reach_us = 1650, .lift_lo_us = 1300, .lift_hi_us = 2250 },   // низ из прохода 1, не перепроверен
+    { .reach_us = 1850, .lift_lo_us = 1350, .lift_hi_us = 2250 },
+    { .reach_us = 2000, .lift_lo_us = 1300, .lift_hi_us = 2250 },
+    { .reach_us = 2150, .lift_lo_us = 1350, .lift_hi_us = 2050 },
+    { .reach_us = 2200, .lift_lo_us = 1300, .lift_hi_us = 2000 },   // низ — губки на столе (проход 3)
 };
 
 const size_t LR_ENVELOPE_COUNT = sizeof(LR_ENVELOPE) / sizeof(LR_ENVELOPE[0]);

@@ -9,8 +9,11 @@
     z = z0 + L1*sin a + L2*sin b
 
 r — от оси базы (в замере от края пластика, +60 мм), z — от стола.
+Строки, в примечании которых стоит «не в подгонку», пропускаются: точка
+замерена, но в модель не годится (захват был наклонён, поза перемерена).
 Запуск: .\\.venv\\Scripts\\python.exe tools\\fit_kinematics.py
-Печатает параметры, невязки по точкам и оценку «без одной точки».
+Печатает параметры (углы приведены к [-pi, pi]), невязки по точкам и оценку
+«без одной точки».
 """
 
 import re
@@ -20,13 +23,18 @@ import numpy as np
 
 AXIS_OFFSET_MM = 60.0
 DOC = Path(__file__).resolve().parent.parent / "docs" / "calibration_lr.md"
+SKIP_MARK = "не в подгонку"
 
 
 def load_points():
     pts = []
+    skipped = 0
     for line in DOC.read_text(encoding="utf-8").splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
         if len(cells) < 5 or not cells[0].isdigit():
+            continue
+        if len(cells) > 5 and SKIP_MARK in cells[5]:
+            skipped += 1
             continue
         try:
             reach, lift, r, z = (float(cells[0]), float(cells[2]),
@@ -34,7 +42,7 @@ def load_points():
         except ValueError:
             continue   # прочерк
         pts.append((lift, reach, r + AXIS_OFFSET_MM, z))
-    return np.array(pts)
+    return np.array(pts), skipped
 
 
 def forward(p, lift, reach):
@@ -128,6 +136,8 @@ def report(title, pts, starts):
     _free = [NAMES.index(n) for n in MODELS[title]]
     q, cost = fit(pts, starts=starts)
     p = _full(q)
+    for k in (NAMES.index("a0"), NAMES.index("b0")):   # угол по модулю 2pi, кинематике всё равно
+        p[k] = np.arctan2(np.sin(p[k]), np.cos(p[k]))
     r, z = forward(p, pts[:, 0], pts[:, 1])
     err = np.hypot(r - pts[:, 2], z - pts[:, 3])
     loo = []
@@ -144,8 +154,8 @@ def report(title, pts, starts):
 
 
 def main():
-    pts = load_points()
-    print(f"точек: {len(pts)}")
+    pts, skipped = load_points()
+    print(f"точек: {len(pts)}, пропущено «{SKIP_MARK}»: {skipped}")
     results = {t: report(t, pts, 150) for t in MODELS}
     best = min(results, key=lambda t: np.sqrt(np.mean(results[t][1] ** 2)))
     p, err = results[best]
