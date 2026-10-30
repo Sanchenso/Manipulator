@@ -95,6 +95,34 @@ class Kinematics:
             (-j21 * vr_mm_s + j11 * vz_mm_s) / det,
         )
 
+    def inverse(self, r_mm: float, z_mm: float) -> list[tuple[float, float]]:
+        """Позы (lift, reach), мкс, в которых модель ставит рабочую точку в (r, z).
+
+        Оба решения двухзвенки, без пределов: какое годится, решает вызывающий.
+        Пусто — точка дальше суммы звеньев или ближе их разности. В kin.c этой
+        функции нет: прошивка ведёт точку по скоростям (joint_rates), обратная
+        задача нужна только обратному замеру (tools/calib_inverse.py).
+        """
+        dx, dz = r_mm - self.r0, z_mm - self.z0
+        d = math.hypot(dx, dz)
+        if d < 1e-9:
+            return []
+        c = (d * d + self.l1 ** 2 - self.l2 ** 2) / (2.0 * self.l1 * d)
+        if abs(c) > 1.0:
+            return []
+
+        phi = math.atan2(dz, dx)
+        poses = []
+        for sign in (1.0, -1.0):
+            a = phi + sign * math.acos(c)
+            b = math.atan2(dz - self.l1 * math.sin(a), dx - self.l1 * math.cos(a))
+            # Угол известен по модулю 2pi: берём ближайший к середине хода сервы.
+            a += 2.0 * math.pi * round((self.a0 - a) / (2.0 * math.pi))
+            b += 2.0 * math.pi * round((self.b0 - b) / (2.0 * math.pi))
+            poses.append((1500.0 + (a - self.a0) / self.a1,
+                          1500.0 + (b - self.b0) / self.b2))
+        return poses
+
 
 class Envelope:
     """Связанная область lift/reach: для каждого reach — допустимый отрезок lift.

@@ -11,6 +11,9 @@
 r — от оси базы (в замере от края пластика, +60 мм), z — от стола.
 Строки, в примечании которых стоит «не в подгонку», пропускаются: точка
 замерена, но в модель не годится (захват был наклонён, поза перемерена).
+Строки «только проверка» в подгонку не идут, но их ошибка под моделью
+прошивки печатается: с 26.10.2026 так помечен весь замер до обратного —
+модель подгоняется только по обратному замеру, он точнее.
 Запуск: .\\.venv\\Scripts\\python.exe tools\\fit_kinematics.py
 Печатает параметры (углы приведены к [-pi, pi]), невязки по точкам и оценку
 «без одной точки».
@@ -24,10 +27,11 @@ import numpy as np
 AXIS_OFFSET_MM = 60.0
 DOC = Path(__file__).resolve().parent.parent / "docs" / "calibration_lr.md"
 SKIP_MARK = "не в подгонку"
+CHECK_MARK = "только проверка"
 
 
 def load_points():
-    pts = []
+    pts, checks = [], []
     skipped = 0
     for line in DOC.read_text(encoding="utf-8").splitlines():
         cells = [c.strip() for c in line.strip().strip("|").split("|")]
@@ -41,8 +45,9 @@ def load_points():
                                  float(cells[3]), float(cells[4]))
         except ValueError:
             continue   # прочерк
-        pts.append((lift, reach, r + AXIS_OFFSET_MM, z))
-    return np.array(pts), skipped
+        point = (lift, reach, r + AXIS_OFFSET_MM, z)
+        (checks if len(cells) > 5 and CHECK_MARK in cells[5] else pts).append(point)
+    return np.array(pts), np.array(checks), skipped
 
 
 def forward(p, lift, reach):
@@ -63,6 +68,8 @@ MODELS = {
     "a(lift), b(reach)": ("r0", "z0", "L1", "L2", "a0", "a1", "b0", "b2"),
     "a(lift), b(lift,reach)": ("r0", "z0", "L1", "L2", "a0", "a1", "b0", "b1", "b2"),
 }
+# Эту структуру считают kin.c и manipulator/kin.py: её числа — в kin.h и YAML.
+FIRMWARE_MODEL = "a(lift), b(reach)"
 NAMES = ["r0", "z0", "L1", "L2", "a0", "a1", "a2", "b0", "b1", "b2"]
 _free = list(range(len(NAMES)))
 
@@ -153,17 +160,27 @@ def report(title, pts, starts):
     return p, err
 
 
-def main():
-    pts, skipped = load_points()
-    print(f"точек: {len(pts)}, пропущено «{SKIP_MARK}»: {skipped}")
-    results = {t: report(t, pts, 150) for t in MODELS}
-    best = min(results, key=lambda t: np.sqrt(np.mean(results[t][1] ** 2)))
-    p, err = results[best]
+def table(p, pts):
     r, z = forward(p, pts[:, 0], pts[:, 1])
-    print(f"\nлучшая по невязке: {best}")
+    err = np.hypot(r - pts[:, 2], z - pts[:, 3])
     print("  lift reach |  r_изм  z_изм |  r_мод  z_мод | ошибка")
     for (lift, reach, rm, zm), rr, zz, e in zip(pts, r, z, err):
         print(f"  {lift:4.0f} {reach:5.0f} | {rm:6.0f} {zm:5.0f} | {rr:6.0f} {zz:5.0f} | {e:5.1f}")
+    return err
+
+
+def main():
+    pts, checks, skipped = load_points()
+    print(f"точек: {len(pts)}, «{CHECK_MARK}»: {len(checks)}, пропущено «{SKIP_MARK}»: {skipped}")
+    results = {t: report(t, pts, 150) for t in MODELS}
+    best = min(results, key=lambda t: np.sqrt(np.mean(results[t][1] ** 2)))
+    p = results[FIRMWARE_MODEL][0]
+    print(f"\nлучшая по невязке: {best}; по точкам — модель прошивки, {FIRMWARE_MODEL}")
+    table(p, pts)
+    if len(checks):
+        print(f"\n«{CHECK_MARK}» под моделью прошивки:")
+        err = table(p, checks)
+        print(f"  итого {np.sqrt(np.mean(err**2)):.1f} / макс {err.max():.1f} мм")
 
 
 if __name__ == "__main__":

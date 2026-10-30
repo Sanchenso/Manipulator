@@ -17,7 +17,7 @@ const joint_t JOINTS[] = {
     {
         .name = "base",
         .channel = MAESTRO_CH_BASE,
-        .min_us = 368,      // MG946R, расширено 30.09.2026 (проверено на железе)
+        .min_us = 368,      // DS3218-270 с 31.10.2026: = механика (проверено на железе)
         .max_us = 2608,
         .home_us = 1520,
         .max_speed_us_per_s = 750,

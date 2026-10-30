@@ -41,7 +41,7 @@ Pololu Micro Maestro: пульт (геймпад Xbox по BLE или рука �
 |---|---|---|
 | Управляющий контроллер | DOIT ESP32 DevKit V1 | UART2 → Maestro, COM6 для прошивки |
 | Контроллер приводов | Pololu Micro Maestro 6 (USC02A) | UART, fixed baud 115200 |
-| Приводы | MG946R, 2× DS3218, MG90S | каналы **2–5** |
+| Приводы | DS3218-270 (base), 2× DS3218, MG90S | каналы **2–5** |
 | Дисплей | LCD1602 на PCF8574 | I2C, адрес 0x27 |
 | Питание | MP1584 → 5 В логика, UBEC 10A → 6 В сервы | 3S Li-ion, SW1 — общий выключатель |
 | Пульт | Xbox Wireless Controller | **BLE напрямую к плате**; через ПК по Wi-Fi — запасной путь |
