@@ -11,6 +11,7 @@
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "joints.h"
+#include "modes.h"
 
 static const char *TAG = "ble_link";
 
@@ -38,6 +39,9 @@ static const char *TAG = "ble_link";
 // Больше 1 — малый ход даёт скорость ближе к порогу, полный ход остаётся
 // полным. ДУБЛЬ expo из config/gamepad_xbox.yaml.
 #define STICK_EXPO 2.0f
+
+// Три числа выше — профиль mod1. Режим (modes.h) может их перекрыть, как
+// и раскладку базы и «одну ось за раз»: берутся из mode_current() каждый шаг.
 
 // Порядок суставов — по ИМЕНАМ, как и в протоколе link.c: в joints.h
 // строки могут переехать, а раскладка геймпада от этого меняться
@@ -74,6 +78,9 @@ static int64_t s_rb_held_since_us;
 // Только такое нажатие может перевзвести.
 static bool s_rb_press_was_latched;
 
+// Крестовина по вертикали в прошлом отчёте: +1 ↑, −1 ↓, 0 — нет.
+static int s_hat_y;
+
 static esp_err_t resolve_joints(void)
 {
     s_base = arm_joint_index(JOINT_BASE);
@@ -105,7 +112,7 @@ static void on_report(const ble_pad_state_t *state)
 //
 //   base  ← правый стик X, без инверсии: стик вправо → к max_us, это
 //           поворот вправо (MG946R — стенд 24.10.2026, DS3218-270 —
-//           стенд 31.10.2026)
+//           стенд 31.10.2026). В mod3 — левый стик X, тот же знак
 //   lift  ← правый стик Y, инверсия: стик вверх → к max_us
 //   reach ← левый стик Y,  инверсия: стик вперёд → к max_us
 //   grip  ← курки навстречу: LT открывает (к max_us),
@@ -115,19 +122,67 @@ static void on_report(const ble_pad_state_t *state)
 // нормированы по-SDL'овски (вправо и вниз положительные), поэтому
 // правило переносится один в один.
 //
-// Мёртвая зона уже снята в ble_pad.c; здесь поверх неё — кривая и нижний
-// порог, как в Gamepad.read() стенда. Курков захвата они не касаются.
-static float stick_curve(float value, float min_ratio)
+// Мёртвая зона уже снята в ble_pad.c; здесь поверх неё — «одна ось»,
+// кривая и нижний порог, как в Gamepad.read() стенда. Курков захвата
+// они не касаются.
+typedef struct {
+    float base, lift, reach, grip;   // доли скорости, -1..+1
+} commands_t;
+
+static float stick_curve(float value, float min_ratio, float expo)
 {
     if (value == 0.0f) {
         return 0.0f;
     }
-    float shaped = powf(value > 0.0f ? value : -value, STICK_EXPO);
+    float shaped = powf(value > 0.0f ? value : -value, expo);
     float magnitude = min_ratio + (1.0f - min_ratio) * shaped;
     return value > 0.0f ? magnitude : -magnitude;
 }
 
-static void apply(const ble_pad_state_t *pad, bool allow)
+static commands_t shape(const ble_pad_state_t *pad, const arm_mode_t *mode)
+{
+    // Ноль в режиме — «как в mod1» (modes.h).
+    const float expo = mode->expo > 0.0f ? mode->expo : STICK_EXPO;
+    const float min_ratio = mode->min_ratio > 0.0f ? mode->min_ratio : STICK_MIN_RATIO;
+    const float base_min = mode->base_min_ratio > 0.0f ? mode->base_min_ratio : BASE_MIN_RATIO;
+
+    float base = mode->base_left_stick ? pad->lx : pad->rx;
+    float lift = -pad->ry;
+    float reach = -pad->ly;
+
+    if (mode->one_axis) {
+        // Одна ось за раз (mod3): едет та, куда стик отклонён сильнее, —
+        // без неожиданных диагоналей. При равенстве — по порядку осей
+        // в gamepad_xbox.yaml (base, reach, lift), как max() на стенде.
+        const float b = fabsf(base);
+        const float r = fabsf(reach);
+        const float l = fabsf(lift);
+        if (b >= r && b >= l) {
+            reach = lift = 0.0f;
+        } else if (r >= l) {
+            base = lift = 0.0f;
+        } else {
+            base = reach = 0.0f;
+        }
+    }
+
+    // Оба курка зажаты — суммарно ноль, захват стоит. Это разумно.
+    float grip = pad->lt - pad->rt;
+    if (grip > 1.0f) {
+        grip = 1.0f;
+    } else if (grip < -1.0f) {
+        grip = -1.0f;
+    }
+
+    return (commands_t){
+        .base = stick_curve(base, base_min, expo),
+        .lift = stick_curve(lift, min_ratio, expo),
+        .reach = stick_curve(reach, min_ratio, expo),
+        .grip = grip,
+    };
+}
+
+static void apply(const commands_t *cmd, bool allow)
 {
     if (!allow) {
         // Разрешения нет — шлём нули, а не отклонение стиков. arm.c и сам
@@ -143,18 +198,35 @@ static void apply(const ble_pad_state_t *pad, bool allow)
 
     arm_hold_enable();
 
-    arm_set_velocity((size_t)s_base, stick_curve(pad->rx, BASE_MIN_RATIO));
-    arm_set_velocity((size_t)s_lift, stick_curve(-pad->ry, STICK_MIN_RATIO));
-    arm_set_velocity((size_t)s_reach, stick_curve(-pad->ly, STICK_MIN_RATIO));
+    arm_set_velocity((size_t)s_base, cmd->base);
+    arm_set_velocity((size_t)s_lift, cmd->lift);
+    arm_set_velocity((size_t)s_reach, cmd->reach);
+    arm_set_velocity((size_t)s_grip, cmd->grip);
+}
 
-    // Оба курка зажаты — суммарно ноль, захват стоит. Это разумно.
-    float grip = pad->lt - pad->rt;
-    if (grip > 1.0f) {
-        grip = 1.0f;
-    } else if (grip < -1.0f) {
-        grip = -1.0f;
+// Крестовина — классический hat (docs/ble.md, замер 16.09.2026): 0 покой,
+// 1…8 по часовой от «вверх». Нужна только вертикаль: диагонали ↖↑↗ — это ↑.
+static int hat_y(uint8_t hat)
+{
+    switch (hat) {
+    case 8: case 1: case 2: return 1;
+    case 4: case 5: case 6: return -1;
+    default:                return 0;
     }
-    arm_set_velocity((size_t)s_grip, grip);
+}
+
+// Крестовина ↑/↓ листает режимы — и больше ничего (решение 31.10.2026: не
+// усложнять). Срабатывает на нажатие, а не на удержание: съезд пальца
+// ↑ → ↑↗ новым нажатием не считается. Смена — только в покое.
+static void hat_poll(uint8_t hat, bool controls_at_rest)
+{
+    const int y = hat_y(hat);
+    const int previous = s_hat_y;
+    s_hat_y = y;
+    if (y == 0 || y == previous) {
+        return;
+    }
+    (void)mode_step(y, controls_at_rest);
 }
 
 // Опрос RB: короткое нажатие взводит защёлку, удержание отдельного
@@ -247,7 +319,10 @@ static void ble_link_task(void *arg)
         }
 
         rb_poll(pad.stop);
-        apply(&pad, !s_latched);
+        const commands_t cmd = shape(&pad, mode_current());
+        apply(&cmd, !s_latched);
+        hat_poll(pad.hat, cmd.base == 0.0f && cmd.lift == 0.0f &&
+                          cmd.reach == 0.0f && cmd.grip == 0.0f);
     }
 }
 
@@ -268,6 +343,7 @@ esp_err_t ble_link_init(void)
     s_latched = false;
     s_rb_held_since_us = 0;
     s_rb_press_was_latched = false;
+    s_hat_y = 0;
 
     // Задачу поднимаем ДО стека: отчёты могут пойти сразу после подписки,
     // и принимать их должно быть уже кому.

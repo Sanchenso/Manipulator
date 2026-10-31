@@ -19,12 +19,14 @@
 #include "esp_flash.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_timer.h"
 #include "driver/i2c_master.h"
 #include "i2c_scan.h"
 #include "joints.h"
 #include "lcd1602.h"
 #include "link.h"
 #include "maestro.h"
+#include "modes.h"
 #include "net_config.h"
 #include "selftest.h"
 #include "transport.h"
@@ -98,7 +100,7 @@ static void apply_maestro_limits(void)
 {
     for (size_t i = 0; i < JOINT_COUNT; i++) {
         const joint_t *j = &JOINTS[i];
-        const uint16_t speed = joint_maestro_speed_units(j);
+        const uint16_t speed = joint_maestro_speed_units((float)j->max_speed_us_per_s);
         const uint16_t accel = joint_maestro_accel_units(j);
 
         esp_err_t err = maestro_set_speed(j->channel, speed);
@@ -161,6 +163,81 @@ static void read_battery(char *field, size_t size)
     snprintf(field, size, "%3d%%", percent);
 }
 
+// Сколько верхняя строка говорит о нажатии крестовины — название нового
+// режима или отказ, — прежде чем вернуться к состоянию.
+#define MODE_EVENT_SHOW_US (2 * 1000 * 1000)
+
+// Верхняя строка экрана: что собрал poll_maestro() в последний раз. Её же
+// перерисовывает главный цикл, когда нажали крестовину: ждать секунду
+// до следующего опроса, чтобы увидеть новый режим, — долго.
+static struct {
+    bool valid;                       // собрана, и Maestro на связи
+    bool stop_latched;                // RB защёлкнул остановку
+    uint16_t flags;                   // ошибки Maestro
+    char state[LCD1602_COLS + 1];     // состояние словами
+    char battery[16];                 // четыре знака заряда или пусто
+} s_top;
+
+#if TRANSPORT == TRANSPORT_BLE
+// Свежее ли последнее событие крестовины. kind — какое.
+static bool mode_event_recent(mode_event_t *kind)
+{
+    int64_t when_us;
+    mode_last_event(kind, &when_us);
+    return *kind != MODE_EVENT_NONE && esp_timer_get_time() - when_us < MODE_EVENT_SHOW_US;
+}
+
+// Надо ли перерисовать верхнюю строку из-за режима: новое событие
+// крестовины или истекли его две секунды.
+static bool mode_display_changed(void)
+{
+    static uint32_t s_seen_seq;
+    static bool s_seen_recent;
+    mode_event_t kind;
+    int64_t when_us;
+    const uint32_t seq = mode_last_event(&kind, &when_us);
+    const bool recent = mode_event_recent(&kind);
+    const bool changed = seq != s_seen_seq || recent != s_seen_recent;
+    s_seen_seq = seq;
+    s_seen_recent = recent;
+    return changed;
+}
+#endif
+
+// Верхняя строка. Только латиница: HD44780 кириллицу не знает.
+static void draw_top(lcd1602_t *lcd)
+{
+    // С запасом: обрезает по ширине экрана lcd1602_line, а GCC должен
+    // видеть, что склейка влезает.
+    char top[64];
+    top[0] = '\0';
+    if (s_top.stop_latched) {
+#if TRANSPORT == TRANSPORT_BLE
+        snprintf(top, sizeof(top), "STOP: hold RB %ds", BLE_LINK_REARM_MS / 1000);
+#endif
+    } else if (s_top.flags != 0) {
+        snprintf(top, sizeof(top), "Maestro err %04X", s_top.flags);
+    } else {
+#if TRANSPORT == TRANSPORT_BLE
+        // Режим — в начале строки: «M2 pad GO    87%». Две секунды после
+        // нажатия крестовины вместо состояния — что вышло: название режима
+        // («M2 child») или отказ, если рука не в покое («M1 stop first»).
+        mode_event_t kind;
+        const bool recent = mode_event_recent(&kind);
+        const char number = (char)('1' + mode_current_index());
+        if (recent && kind == MODE_EVENT_REFUSED) {
+            snprintf(top, sizeof(top), "M%c stop first", number);
+        } else {
+            snprintf(top, sizeof(top), "M%c %-9s%s", number,
+                     recent ? mode_current()->title : s_top.state, s_top.battery);
+        }
+#else
+        snprintf(top, sizeof(top), "%-12s%s", s_top.state, s_top.battery);
+#endif
+    }
+    lcd1602_line(lcd, 0, top);
+}
+
 // Один цикл опроса: флаги ошибок и позиции всех четырёх каналов.
 // Только чтение. lcd может быть NULL, если дисплей не поднялся.
 static void poll_maestro(lcd1602_t *lcd)
@@ -173,6 +250,7 @@ static void poll_maestro(lcd1602_t *lcd)
         ESP_LOGW(TAG, "Maestro не отвечает (%s). Проверить: режим "
                       "UART fixed baud rate, скорость %d, питание VIN, "
                       "провода TX/RX", esp_err_to_name(err), MAESTRO_BAUDRATE);
+        s_top.valid = false;
         if (lcd) {
             lcd1602_line(lcd, 0, "Maestro: no link");
             lcd1602_line(lcd, 1, "check UART mode");
@@ -189,18 +267,19 @@ static void poll_maestro(lcd1602_t *lcd)
     // Взведённая защёлка RB показывается выше всего остального, включая
     // ошибки Maestro: человек, нажавший остановку, должен видеть на экране
     // её, а не сообщение о чём-то ещё. И сразу — как её снять.
-    bool stop_latched = false;
+    s_top.stop_latched = false;
+    s_top.flags = flags;
 
     // Строка состояния для дисплея — словами, не числами. Частота
     // отчётов осталась только в логе: на экране она была шумом —
     // геймпад в покое молчит, и честный ноль выглядел как обрыв связи.
     //
     // Слева — состояние, в последних четырёх знаках — заряд батареи.
-    // Размеры подобраны так, чтобы GCC видел: склейка влезает в status,
-    // а status — в top ниже. Обрезает по ширине экрана lcd1602_line.
-    char state[LCD1602_COLS + 1];
-    char battery[16];
-    read_battery(battery, sizeof(battery));
+    // В BLE-пути перед состоянием ещё режим (draw_top), поэтому слова
+    // там короче: не больше девяти знаков.
+    char *state = s_top.state;
+    const size_t state_size = sizeof(s_top.state);
+    read_battery(s_top.battery, sizeof(s_top.battery));
 
 #if TRANSPORT == TRANSPORT_BLE
     ble_link_stats_t tr;
@@ -214,11 +293,11 @@ static void poll_maestro(lcd1602_t *lcd)
              tr.reports, tr.bad, tr.drops,
              tr.latched ? ", RB ЗАЩЁЛКНУЛ СТОП" : "",
              arm_motion_allowed() ? "подтверждено" : "нет");
-    stop_latched = tr.latched;
+    s_top.stop_latched = tr.latched;
     if (tr.connected) {
-        snprintf(state, sizeof(state), "pad ok %s", arm_motion_allowed() ? "GO" : "--");
+        snprintf(state, state_size, "pad %s", arm_motion_allowed() ? "GO" : "--");
     } else {
-        snprintf(state, sizeof(state), "BLE: no pad");
+        snprintf(state, state_size, "no pad");
     }
 #else
     link_stats_t tr;
@@ -229,14 +308,12 @@ static void poll_maestro(lcd1602_t *lcd)
              tr.frames, tr.lost, tr.bad,
              arm_motion_allowed() ? "подтверждено" : "нет");
     if (tr.client) {
-        snprintf(state, sizeof(state), "link ok %s", arm_motion_allowed() ? "GO" : "--");
+        snprintf(state, state_size, "link ok %s", arm_motion_allowed() ? "GO" : "--");
     } else {
-        snprintf(state, sizeof(state), "%s", NET_AP_IP);
+        snprintf(state, state_size, "%s", NET_AP_IP);
     }
 #endif
-
-    char status[LCD1602_COLS + 16];
-    snprintf(status, sizeof(status), "%-12s%s", state, battery);
+    s_top.valid = true;
 
     // Размер по JOINT_MAX, а не по четырём: циклы ходят до JOINT_COUNT,
     // а потолок у него именно JOINT_MAX — это проверяет arm_init().
@@ -263,18 +340,7 @@ static void poll_maestro(lcd1602_t *lcd)
     // Верхняя строка: пока источника нет — что с ним, как пошли кадры —
     // их частота и разрешение. Флаги Maestro показываем только когда они
     // ненулевые: в норме там всегда нули, и строка тратилась впустую.
-    // Только латиница: HD44780 кириллицу не знает.
-    char top[LCD1602_COLS + 16];
-    if (stop_latched) {
-#if TRANSPORT == TRANSPORT_BLE
-        snprintf(top, sizeof(top), "STOP: hold RB %ds", BLE_LINK_REARM_MS / 1000);
-#endif
-    } else if (flags != 0) {
-        snprintf(top, sizeof(top), "Maestro err %04X", flags);
-    } else {
-        snprintf(top, sizeof(top), "%s", status);
-    }
-    lcd1602_line(lcd, 0, top);
+    draw_top(lcd);
 
     // Вся поза разом, в долях хода каждого сустава: B45 L12 R78 G03.
     //
@@ -395,6 +461,8 @@ void app_main(void)
         // кадры некому отдавать, а лишний стек на стенде — лишний ток
         // и лишние 55 КБ DRAM. Поднимается РОВНО ОДИН транспорт.
 #if TRANSPORT == TRANSPORT_BLE
+        // Последний режим — до пульта: первые же кадры идут уже в нём.
+        modes_init();
         if (ble_link_init() != ESP_OK) {
             ESP_LOGE(TAG, "BLE не поднялся, управление только по кнопке");
         }
@@ -426,6 +494,13 @@ void app_main(void)
         if (maestro_ok) {
             selftest_poll(lcd_ok ? &lcd : NULL);
         }
+
+#if TRANSPORT == TRANSPORT_BLE
+        // Нажали крестовину — режим на экране сразу, а не на следующем опросе.
+        if (lcd_ok && s_top.valid && mode_display_changed()) {
+            draw_top(&lcd);
+        }
+#endif
 
         vTaskDelay(pdMS_TO_TICKS(100));
         tick++;

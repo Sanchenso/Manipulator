@@ -93,6 +93,10 @@ typedef struct {
 extern const envelope_pt_t LR_ENVELOPE[];
 extern const size_t LR_ENVELOPE_COUNT;
 
+// Допустимый отрезок lift при этом reach, мкс. false — таблица этот reach
+// не покрывает, отрезок не ограничен. Дубль Envelope.bounds_us() стенда.
+bool joint_lr_bounds_us(float reach_us, float *lift_lo_us, float *lift_hi_us);
+
 // Насколько точка (lift, reach) вне связанной области, в мкс по оси lift.
 // 0 — внутри или таблица не покрывает этот reach.
 float joint_lr_violation_us(float lift_us, float reach_us);
@@ -101,5 +105,8 @@ float joint_lr_violation_us(float lift_us, float reach_us);
 // Скорость: 1 единица = 25 мкс/с. Ускорение: 1 единица = 312.5 мкс/с².
 // Пересчёт живёт здесь, а не числами по коду — это второе место после
 // четвертей микросекунды, где легко перепутать единицы.
-uint16_t joint_maestro_speed_units(const joint_t *j);
+//
+// Скорость передаётся числом, а не берётся из JOINTS: режим (modes.h)
+// меняет её на ходу, и потолок в Maestro обязан меняться вместе с ней.
+uint16_t joint_maestro_speed_units(float max_speed_us_per_s);
 uint16_t joint_maestro_accel_units(const joint_t *j);

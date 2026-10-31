@@ -1,6 +1,7 @@
 """Кинематика рабочей точки и связанная область lift/reach.
 
-ПОРТ firmware/main/kin.c и joint_lr_violation_us() из firmware/main/joints.c
+ПОРТ firmware/main/kin.c и joint_lr_violation_us() / joint_lr_bounds_us()
+из firmware/main/joints.c
 для пути по USB (стенд шага 0 этапа 10): профиль движения, подобранный здесь,
 должен переноситься в прошивку один в один. Числа сюда не копируются — они
 берутся из config/arm_sg90.yaml (`kinematics`, `envelope_lr`), который сам

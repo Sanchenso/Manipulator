@@ -8,7 +8,9 @@
 Крестовина ↑/↓ листает режимы по кругу. Смена — только в покое: стики
 отпущены и рампа догорела. Иначе скорость прыгнула бы посреди движения.
 
-Только стенд: в прошивке режимов пока нет.
+С 31.10.2026 режимы есть и в прошивке: таблица firmware/main/modes.c — дубль
+config/modes.yaml, выбор — та же крестовина, режим на экране. Правишь одно —
+правь второе.
 """
 
 from __future__ import annotations
@@ -72,16 +74,21 @@ class Modes:
 
 
 class ModeSwitch:
-    """Крестовина ↑/↓ — режим. Срабатывает на нажатие, а не на удержание."""
+    """Крестовина ↑/↓ — режим. Срабатывает на нажатие, а не на удержание.
+
+    Нажатие — фронт по вертикали: съезд пальца ↑ → ↑↗ новым нажатием
+    не считается (до 31.10.2026 считался и листал второй раз). Так же
+    hat_poll() в firmware/main/ble_link.c.
+    """
 
     def __init__(self, modes: Modes) -> None:
         self.modes = modes
-        self._last = (0, 0)
+        self._last_y = 0
 
     def poll(self, hat: tuple[int, int], at_rest: bool) -> str:
         """Событие для лога или пустая строка."""
-        previous, self._last = self._last, hat
-        if hat == previous or hat[1] == 0:
+        previous, self._last_y = self._last_y, hat[1]
+        if hat[1] == previous or hat[1] == 0:
             return ""
         if not at_rest:
             return "режим не сменён: рука в движении"

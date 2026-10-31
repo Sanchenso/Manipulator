@@ -26,6 +26,7 @@
 #define TRANSPORT_WIFI 1
 #define TRANSPORT_BLE  2
 
-// Временно Wi-Fi (29.09.2026): управление жестами с ПК, tools/gesture_control.py.
-// Боевой путь — геймпад по BLE (TRANSPORT_BLE); вернуть, когда жесты не нужны.
-#define TRANSPORT TRANSPORT_WIFI
+// Боевой путь — геймпад по BLE: с 31.10.2026 снова он, вместе с режимами
+// (modes.h) и выбором режима крестовиной. Жестам (tools/gesture_control.py)
+// нужен TRANSPORT_WIFI — переключить и перезалить.
+#define TRANSPORT TRANSPORT_BLE

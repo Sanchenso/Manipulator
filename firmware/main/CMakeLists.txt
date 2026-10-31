@@ -6,6 +6,8 @@ idf_component_register(
         "maestro.c"
         "joints.c"
         "kin.c"
+        "tool.c"
+        "modes.c"
         "arm.c"
         "wifi.c"
         "link.c"

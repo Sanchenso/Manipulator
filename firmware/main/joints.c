@@ -72,12 +72,12 @@ const envelope_pt_t LR_ENVELOPE[] = {
 
 const size_t LR_ENVELOPE_COUNT = sizeof(LR_ENVELOPE) / sizeof(LR_ENVELOPE[0]);
 
-float joint_lr_violation_us(float lift_us, float reach_us)
+bool joint_lr_bounds_us(float reach_us, float *lift_lo_us, float *lift_hi_us)
 {
     if (LR_ENVELOPE_COUNT < 2 ||
         reach_us < (float)LR_ENVELOPE[0].reach_us ||
         reach_us > (float)LR_ENVELOPE[LR_ENVELOPE_COUNT - 1].reach_us) {
-        return 0.0f;
+        return false;
     }
 
     size_t k = 1;
@@ -89,8 +89,17 @@ float joint_lr_violation_us(float lift_us, float reach_us)
 
     const float span = (float)(b->reach_us - a->reach_us);
     const float t = span > 0.0f ? (reach_us - (float)a->reach_us) / span : 0.0f;
-    const float lo = (float)a->lift_lo_us + t * ((float)b->lift_lo_us - (float)a->lift_lo_us);
-    const float hi = (float)a->lift_hi_us + t * ((float)b->lift_hi_us - (float)a->lift_hi_us);
+    *lift_lo_us = (float)a->lift_lo_us + t * ((float)b->lift_lo_us - (float)a->lift_lo_us);
+    *lift_hi_us = (float)a->lift_hi_us + t * ((float)b->lift_hi_us - (float)a->lift_hi_us);
+    return true;
+}
+
+float joint_lr_violation_us(float lift_us, float reach_us)
+{
+    float lo, hi;
+    if (!joint_lr_bounds_us(reach_us, &lo, &hi)) {
+        return 0.0f;
+    }
 
     if (lift_us < lo) {
         return lo - lift_us;
@@ -117,9 +126,10 @@ static float hardware_speed_us_per_s(const joint_t *j)
     return (float)j->max_speed_us_per_s * MAESTRO_HEADROOM;
 }
 
-uint16_t joint_maestro_speed_units(const joint_t *j)
+uint16_t joint_maestro_speed_units(float max_speed_us_per_s)
 {
-    const float units = roundf(hardware_speed_us_per_s(j) / 25.0f);
+    // Ноль в Maestro означает «без ограничения», поэтому снизу режем единицей.
+    const float units = roundf(max_speed_us_per_s * MAESTRO_HEADROOM / 25.0f);
     return (uint16_t)(units < 1.0f ? 1.0f : units);
 }
 

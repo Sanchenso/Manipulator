@@ -2,6 +2,7 @@
 
 #include <math.h>
 #include <string.h>
+#include <stdio.h>
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -11,6 +12,7 @@
 #include "joints.h"
 #include "kin.h"
 #include "maestro.h"
+#include "tool.h"
 
 static const char *TAG = "arm";
 
@@ -51,6 +53,15 @@ static int s_lift = -1;
 static int s_reach = -1;
 // Упирается ли сейчас сустав в связанную область. Для лога по переходу.
 static bool s_lr_blocked[JOINT_MAX];
+// То же для рабочей точки: lift и reach у предела едут парой (tool.c).
+static bool s_tool_blocked;
+
+// Профиль текущего режима (modes.h, arm_set_mode): скорость сустава при
+// доле 1.0, скорость рабочей точки, рампа. До первой смены — константы,
+// это mod1. Меняется только в покое, читается под блокировкой.
+static float s_max_speed[JOINT_MAX];   // мкс/с
+static float s_tool_speed;             // мм/с
+static float s_ramp_s;
 
 // Две отметки времени, и обе должны быть свежими, чтобы рука ехала.
 // Команды скорости и разрешение приходят от одного источника, но по
@@ -219,6 +230,77 @@ void arm_stop(void)
     UNLOCK();
 }
 
+esp_err_t arm_set_mode(const arm_mode_t *mode)
+{
+    if (!arm_ready()) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    float speed[JOINT_MAX];
+    for (size_t i = 0; i < JOINT_COUNT; i++) {
+        const uint16_t own = mode_joint_speed(mode, JOINTS[i].name);
+        speed[i] = (float)(own ? own : JOINTS[i].max_speed_us_per_s);
+    }
+
+    LOCK();
+    bool rest = true;
+    for (size_t i = 0; i < JOINT_COUNT; i++) {
+        const joint_state_t *st = &s_state[i];
+        rest = rest && st->ratio == 0.0f && st->eff == 0.0f && !st->has_goal;
+    }
+    if (!rest) {
+        UNLOCK();
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Блокировку держим и на время отправки (четыре Set Speed, ~1.4 мс):
+    // режим меняется редко и в покое, а задача управления не должна начать
+    // шаг, пока потолок в Maestro и профиль здесь не совпали.
+    esp_err_t err = ESP_OK;
+    size_t done = 0;
+    while (done < JOINT_COUNT) {
+        err = maestro_set_speed(JOINTS[done].channel, joint_maestro_speed_units(speed[done]));
+        if (err != ESP_OK) {
+            break;
+        }
+        done++;
+    }
+    if (err != ESP_OK) {
+        // Кому новый потолок уже ушёл — вернуть прежний: профиль остаётся старым.
+        for (size_t i = 0; i < done; i++) {
+            (void)maestro_set_speed(JOINTS[i].channel, joint_maestro_speed_units(s_max_speed[i]));
+        }
+        UNLOCK();
+        ESP_LOGE(TAG, "%s: Set Speed не прошёл (%s), профиль %s не применён",
+                 JOINTS[done].name, esp_err_to_name(err), mode->name);
+        return err;
+    }
+
+    for (size_t i = 0; i < JOINT_COUNT; i++) {
+        s_max_speed[i] = speed[i];
+    }
+    s_tool_speed = mode->tool_speed_mm_s > 0.0f ? mode->tool_speed_mm_s : KIN_TOOL_SPEED_MM_S;
+    s_ramp_s = mode->ratio_ramp_s > 0.0f ? mode->ratio_ramp_s : ARM_RATIO_RAMP_S;
+    const float tool_speed = s_tool_speed;
+    const float ramp_s = s_ramp_s;
+    UNLOCK();
+
+    char speeds[64];
+    size_t used = 0;
+    speeds[0] = '\0';
+    for (size_t i = 0; i < JOINT_COUNT && used < sizeof(speeds); i++) {
+        const int n = snprintf(speeds + used, sizeof(speeds) - used, "%s%s %.0f",
+                               i ? ", " : "", JOINTS[i].name, (double)speed[i]);
+        if (n < 0) {
+            break;
+        }
+        used += (size_t)n;
+    }
+    ESP_LOGI(TAG, "профиль %s: точка %.0f мм/с, рампа %.2f с, мкс/с: %s",
+             mode->name, (double)tool_speed, (double)ramp_s, speeds);
+    return ESP_OK;
+}
+
 void arm_resync(void)
 {
     if (!arm_ready()) {
@@ -300,12 +382,12 @@ static bool position_control_locked(void)
 #if ARM_CARTESIAN
         if (cart && (int)i == s_lift) {
             err = kin_ws_z(r_goal, st->goal) - z_now;
-            per_ratio = KIN_TOOL_SPEED_MM_S;
+            per_ratio = s_tool_speed;
             dead = ARM_POS_DEAD_MM;
             tol = ARM_POS_SETTLED_MM;
         } else if (cart && (int)i == s_reach) {
             err = r_goal - r_now;
-            per_ratio = KIN_TOOL_SPEED_MM_S;
+            per_ratio = s_tool_speed;
             dead = ARM_POS_DEAD_MM;
             tol = ARM_POS_SETTLED_MM;
         } else
@@ -314,7 +396,7 @@ static bool position_control_locked(void)
             const float lo = (float)joint_safe_min_us(&JOINTS[i]);
             const float hi = (float)joint_safe_max_us(&JOINTS[i]);
             err = lo + st->goal * (hi - lo) - st->target_us;
-            per_ratio = (float)JOINTS[i].max_speed_us_per_s;
+            per_ratio = s_max_speed[i];
             dead = ARM_POS_DEAD_US;
             tol = ARM_POS_SETTLED_US;
         }
@@ -388,8 +470,9 @@ static void arm_step(float dt)
             align_event = 2;
         }
 
-        // Рампа заменяет ограничение ускорения Maestro (ARM_RATIO_RAMP_S).
-        const float max_delta = dt / ARM_RATIO_RAMP_S;
+        // Рампа заменяет ограничение ускорения Maestro (ARM_RATIO_RAMP_S,
+        // у режима — своя).
+        const float max_delta = dt / s_ramp_s;
         for (size_t i = 0; i < JOINT_COUNT; i++) {
             float d = s_state[i].ratio - s_state[i].eff;
             if (d > max_delta) {
@@ -401,42 +484,46 @@ static void arm_step(float dt)
         }
     }
 
-    // Шаг каждого сустава за этот круг, мкс. По умолчанию — доля его
-    // максимальной скорости. В режиме рабочей точки lift и reach заменяются
-    // пересчётом из скорости точки (vz, vr), остальные суставы не трогаются.
+    // Шаг каждого сустава за этот круг, мкс: доля его максимальной скорости
+    // в текущем режиме.
     float step[JOINT_MAX];
     for (size_t i = 0; i < JOINT_COUNT; i++) {
-        step[i] = s_state[i].eff * (float)JOINTS[i].max_speed_us_per_s * dt;
+        step[i] = s_state[i].eff * s_max_speed[i] * dt;
     }
+
+    bool moving = false;
+    tool_result_t tool_edge = TOOL_IDLE;   // TOOL_IDLE — перехода не было
 #if ARM_CARTESIAN
+    // Рабочая точка: lift и reach едут только парой, из скорости точки
+    // (vz, vr), и у предела точка не меняет направление (tool.c, правила
+    // стенда 24–31.10.2026). Прежнего скольжения по суставам здесь нет:
+    // у предела вторая серва ехала одна, и точка уходила по дуге.
     if (s_lift >= 0 && s_reach >= 0) {
-        const float vz = s_state[s_lift].eff * KIN_TOOL_SPEED_MM_S;
-        const float vr = s_state[s_reach].eff * KIN_TOOL_SPEED_MM_S;
-        float rate_lift = 0.0f;
-        float rate_reach = 0.0f;
-        if (vz != 0.0f || vr != 0.0f) {
-            kin_joint_rates(s_state[s_lift].target_us, s_state[s_reach].target_us,
-                            vr, vz, &rate_lift, &rate_reach);
-            // Одна из серв не успевает — замедляем обе поровну: рабочая
-            // точка едет в ту же сторону, только медленнее.
-            const float max_lift = (float)JOINTS[s_lift].max_speed_us_per_s;
-            const float max_reach = (float)JOINTS[s_reach].max_speed_us_per_s;
-            float k = 1.0f;
-            if (fabsf(rate_lift) > max_lift) {
-                k = max_lift / fabsf(rate_lift);
+        const tool_limits_t lim = {
+            .lift_min_us = (float)joint_safe_min_us(&JOINTS[s_lift]),
+            .lift_max_us = (float)joint_safe_max_us(&JOINTS[s_lift]),
+            .reach_min_us = (float)joint_safe_min_us(&JOINTS[s_reach]),
+            .reach_max_us = (float)joint_safe_max_us(&JOINTS[s_reach]),
+            .lift_max_speed_us_per_s = s_max_speed[s_lift],
+            .reach_max_speed_us_per_s = s_max_speed[s_reach],
+        };
+        const tool_result_t result = tool_step(&s_state[s_lift].target_us,
+                                               &s_state[s_reach].target_us,
+                                               s_state[s_reach].eff * s_tool_speed,
+                                               s_state[s_lift].eff * s_tool_speed, dt, &lim);
+        if (result != TOOL_IDLE) {
+            moving = true;
+            const bool blocked = result != TOOL_FREE;
+            if (blocked != s_tool_blocked) {
+                s_tool_blocked = blocked;
+                tool_edge = result;   // залогировать после блокировки
             }
-            if (fabsf(rate_reach) > max_reach && max_reach / fabsf(rate_reach) < k) {
-                k = max_reach / fabsf(rate_reach);
-            }
-            rate_lift *= k;
-            rate_reach *= k;
         }
-        step[s_lift] = rate_lift * dt;
-        step[s_reach] = rate_reach * dt;
+        step[s_lift] = 0.0f;   // уже сдвинуты
+        step[s_reach] = 0.0f;
     }
 #endif
 
-    bool moving = false;
     for (size_t i = 0; i < JOINT_COUNT; i++) {
         joint_state_t *st = &s_state[i];
         const joint_t *j = &JOINTS[i];
@@ -452,8 +539,9 @@ static void arm_step(float dt)
                 next = hi;
             }
 
-            // Связанная область lift/reach. Шаг принимается, если он не
-            // уводит точку дальше от области, чем она уже была: изнутри —
+            // Связанная область lift/reach — только в режиме суставов
+            // (ARM_CARTESIAN 0, на стенде --joint-mode). Шаг принимается, если
+            // он не уводит точку дальше от области, чем она уже была: изнутри —
             // остаёмся внутри, снаружи (после resync) — можно только
             // выезжать. Отвергнутый шаг оставляет цель на месте; другой
             // сустав при этом едет свободно, так что у границы рука
@@ -492,6 +580,12 @@ static void arm_step(float dt)
         } else if (lr_edge[i] == 2) {
             ESP_LOGI(TAG, "%s: область lift/reach отпустила", JOINTS[i].name);
         }
+    }
+
+    if (tool_edge == TOOL_FREE) {
+        ESP_LOGI(TAG, "рабочая точка: предел отпустил");
+    } else if (tool_edge != TOOL_IDLE) {
+        ESP_LOGI(TAG, "рабочая точка у предела: %s", tool_result_name(tool_edge));
     }
 
     if (align_event == 1) {
@@ -576,6 +670,14 @@ esp_err_t arm_init(void)
         s_lift = s_reach = -1;
     }
 
+    // Профиль до первого arm_set_mode() — константы, это mod1. Те же числа
+    // main.c уже выставил потолком в Maestro.
+    for (size_t i = 0; i < JOINT_COUNT; i++) {
+        s_max_speed[i] = (float)JOINTS[i].max_speed_us_per_s;
+    }
+    s_tool_speed = KIN_TOOL_SPEED_MM_S;
+    s_ramp_s = ARM_RATIO_RAMP_S;
+
     // Стартуем из того положения, в котором рука стоит, ничего не дёргая.
     arm_resync();
 
@@ -600,7 +702,7 @@ esp_err_t arm_init(void)
         float r, z;
         kin_forward(s_state[s_lift].target_us, s_state[s_reach].target_us, &r, &z);
         ESP_LOGI(TAG, "режим рабочей точки: %.0f мм/с, сейчас r=%.0f z=%.0f мм по модели",
-                 (double)KIN_TOOL_SPEED_MM_S, (double)r, (double)z);
+                 (double)s_tool_speed, (double)r, (double)z);
     }
 #endif
     ESP_LOGI(TAG, "управление по скорости: %d Гц, сторож %d мс "
