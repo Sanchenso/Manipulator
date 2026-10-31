@@ -159,6 +159,8 @@ T-Camera на USB (прошивка `tools/tcam_uvc/`). Полное описа�
 .\.venv\Scripts\python.exe -m manipulator
 .\.venv\Scripts\python.exe -m manipulator --only base,grip   # только эти суставы
 .\.venv\Scripts\python.exe -m manipulator --joint-mode       # lift/reach — серво напрямую
+.\.venv\Scripts\python.exe -m manipulator --mode mod3        # режим «малыш»; крестовина ↑/↓ — режимы
+.\.venv\Scripts\python.exe -m manipulator --tune             # крестовина подбирает профиль
 
 # диагностика, ничего не двигает
 .\.venv\Scripts\python.exe tools\probe_maestro.py

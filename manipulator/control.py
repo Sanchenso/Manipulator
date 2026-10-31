@@ -7,7 +7,8 @@
 в режиме `USB Dual Port`: в `UART, fixed baud rate` командный порт USB
 молчит (проверено 24.10.2026). С 24.10.2026 это стенд подбора профиля
 движения (шаг 0 этапа 10): шаг цикла повторяет прошивку — рабочая точка,
-рампа, связанная область, — а крестовина меняет профиль на ходу.
+рампа, связанная область. Крестовина ↑/↓ листает режимы (modes.py,
+с 31.10.2026), а с --tune — подбирает профиль на ходу.
 
 **Wi-Fi (`link.py`).** Maestro висит на ESP32, а ПК — только пульт. Отсюда
 уходят сырые доли скорости, всё остальное — интегрирование, пределы суставов,
@@ -27,6 +28,7 @@ from .arm import LOOP_HZ, MAX_DT_S, Arm
 from .gamepad import Gamepad, GamepadUnavailable
 from .link import Link
 from .maestro import Maestro, MaestroError, describe_errors
+from .modes import Modes, ModeSwitch
 from .session import LoopStats, Param, SessionLog, Tuner
 
 RECONNECT_INTERVAL_S = 1.0
@@ -77,6 +79,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-log",
         action="store_true",
         help="не писать лог сеанса в logs/. Только путь по USB",
+    )
+    parser.add_argument(
+        "--mode",
+        metavar="РЕЖИМ",
+        help="режим на старте из config/modes.yaml (mod1 — взрослый, mod2 — ребёнок, "
+             "mod3 — малыш); по умолчанию default оттуда. Только путь по USB",
+    )
+    parser.add_argument(
+        "--tune",
+        action="store_true",
+        help="крестовина подбирает профиль (←/→ — параметр, ↑/↓ — значение), "
+             "а не листает режимы; режим — с --mode. Только путь по USB",
     )
     return parser.parse_args(argv)
 
@@ -190,6 +204,10 @@ def run_usb(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
     отпущенные стики означают «стой», потеря геймпада останавливает руку.
     """
     arm_cfg = config_loader.load(args.arm)
+    modes_cfg = config_loader.load("modes")
+    if args.mode and args.mode not in modes_cfg["modes"]:
+        print(f"--mode: нет режима {args.mode}. Есть: {', '.join(modes_cfg['modes'])}")
+        return 1
 
     controller_cfg = arm_cfg["controller"]
     maestro = Maestro(
@@ -231,6 +249,7 @@ def run_usb(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
 
     stats = LoopStats()
     tuner: Tuner | None = None
+    modes: Modes | None = None
     log: SessionLog | None = None
     try:
         arm.sync_from_hardware()
@@ -260,12 +279,16 @@ def run_usb(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
             print("Уход в домашнюю позу...")
             arm.go_home()
 
+        modes = Modes(modes_cfg, arm, pad)
+        modes.apply(args.mode or modes_cfg.get("default", modes.names[0]))
+        switch = None if args.tune else ModeSwitch(modes)
+
         tuner = Tuner(profile_params(arm, pad))
         if not args.no_log:
-            log = open_log(arm, pad_cfg, tuner, args, only, errors_text, roundtrip)
+            log = open_log(arm, pad_cfg, tuner, modes, args, only, errors_text, roundtrip)
 
-        print_controls(arm, only)
-        usb_loop(arm, pad, tuner, log, only, stats)
+        print_controls(arm, pad, modes, only, args.tune)
+        usb_loop(arm, pad, tuner, modes, switch, log, only, stats)
     except KeyboardInterrupt:
         print("\nОстановлено с клавиатуры.")
     except MaestroError as exc:
@@ -275,8 +298,13 @@ def run_usb(args: argparse.Namespace, pad: Gamepad, pad_cfg: dict) -> int:
         print()
         for line in stats.lines(LOOP_HZ):
             print(line)
-        if tuner is not None:
+        if modes is not None:
+            print(f"Режим на конец сеанса: {modes.current} ({modes.title()})")
+        if tuner is not None and args.tune:
             print("Профиль на конец сеанса (куда переносить):")
+            if modes is not None and modes.current != modes.names[0]:
+                print(f"  (режим {modes.current}: значения переносить "
+                      f"в config/modes.yaml, а не в места ниже)")
             for line in tuner.summary():
                 print(line)
         if log is not None:
@@ -327,7 +355,7 @@ def profile_params(arm: Arm, pad: Gamepad) -> list[Param]:
         pad.min_ratio = value
 
     def set_base_min(value: float) -> None:
-        pad.axis_min_ratio["base"] = value
+        pad.axes["base"]["min_ratio"] = value
 
     params = [speed(["base"], 100, 4000,
                     "max_speed_us_per_s base: joints.c и arm_sg90.yaml")]
@@ -358,7 +386,7 @@ def profile_params(arm: Arm, pad: Gamepad) -> list[Param]:
             where="min_ratio в gamepad_xbox.yaml и STICK_MIN_RATIO в ble_link.c",
         ),
         Param(
-            key="min b", get=lambda: pad.axis_min_ratio.get("base", pad.min_ratio),
+            key="min b", get=lambda: float(pad.axes["base"].get("min_ratio", pad.min_ratio)),
             set=set_base_min, lo=0.0, hi=0.6, step=0.01, mul=False, fmt=".2f",
             where="axes.base.min_ratio в gamepad_xbox.yaml и BASE_MIN_RATIO в ble_link.c",
         ),
@@ -370,6 +398,7 @@ def open_log(
     arm: Arm,
     pad_cfg: dict,
     tuner: Tuner,
+    modes: Modes,
     args: argparse.Namespace,
     only: set[str] | None,
     errors_text: str,
@@ -384,6 +413,8 @@ def open_log(
         "цикл_гц": LOOP_HZ,
         "maestro": f"{arm.maestro.port_name}, {errors_text}, потолок ×{arm.headroom}",
         "get_position_мс": roundtrip or "-",
+        "режим_управления": f"{modes.current} ({modes.title()})"
+                            + (", подбор профиля --tune" if args.tune else ""),
         "профиль": ", ".join(f"{p.key}={p.text()}" for p in tuner.params),
         "мёртвая_зона": ", ".join(f"{k}={v}" for k, v in deadzones.items()),
         "колонки": "cmd — доля от пульта, eff — после рампы, tgt — цель мкс, "
@@ -400,16 +431,32 @@ def open_log(
     return SessionLog("usb", header, columns)
 
 
-def print_controls(arm: Arm, only: set[str] | None) -> None:
-    if arm.cartesian:
-        print("Правый стик: ←/→ база, ↑/↓ точка вверх/вниз. "
-              "Левый стик ↑/↓: точка дальше/ближе. LT/RT — захват.")
+def layout_text(arm: Arm, pad: Gamepad) -> str:
+    """Раскладка текущего режима словами. База — на правом стике X (ось 2)
+    или, в режиме «малыш», на левом (ось 0)."""
+    lift = "точка вверх/вниз" if arm.cartesian else "lift"
+    reach = "точка дальше/ближе" if arm.cartesian else "reach"
+    if pad.axes["base"]["axis"] == 0:
+        text = (f"Левый стик: ←/→ база, ↑/↓ {reach}. Правый стик ↑/↓: {lift}. "
+                f"LT/RT — захват.")
     else:
-        print("Правый стик: ←/→ база, ↑/↓ lift. Левый стик ↑/↓: reach. "
-              "LT/RT — захват.")
+        text = (f"Правый стик: ←/→ база, ↑/↓ {lift}. Левый стик ↑/↓: {reach}. "
+                f"LT/RT — захват.")
+    if pad.one_axis:
+        text += " Едет одна ось — куда стик отклонён сильнее."
+    return text
+
+
+def print_controls(arm: Arm, pad: Gamepad, modes: Modes, only: set[str] | None,
+                   tune: bool) -> None:
+    print(f"Режим {modes.current} ({modes.title()}). {layout_text(arm, pad)}")
     if only:
         print(f"Двигаются только: {', '.join(sorted(only))}.")
-    print("Крестовина: ←/→ — параметр, ↑/↓ — больше/меньше (±15 %).")
+    if tune:
+        print("Крестовина: ←/→ — параметр, ↑/↓ — больше/меньше (±15 %).")
+    else:
+        names = ", ".join(f"{name} {modes.title(name)}" for name in modes.names)
+        print(f"Крестовина ↑/↓ — режим: {names}. Меняется, только когда стики отпущены.")
     print("Рука едет сразу, кнопку держать не надо. Ctrl+C — выход.\n")
 
 
@@ -417,6 +464,8 @@ def usb_loop(
     arm: Arm,
     pad: Gamepad,
     tuner: Tuner,
+    modes: Modes,
+    switch: ModeSwitch | None,
     log: SessionLog | None,
     only: set[str] | None,
     stats: LoopStats,
@@ -441,7 +490,20 @@ def usb_loop(
             commands = pad.read()
             if only is not None:
                 commands = {name: value for name, value in commands.items() if name in only}
-            event = tuner.poll(pad.hat())
+            if switch is None:
+                event = tuner.poll(pad.hat())
+            else:
+                at_rest = (not any(commands.values())
+                           and all(j.eff == 0.0 for j in arm.joints.values()))
+                event = switch.poll(pad.hat(), at_rest)
+                if event.startswith("mode="):
+                    print(f"\nРежим {modes.current} ({modes.title()}). {layout_text(arm, pad)}")
+                    # Новая раскладка — с этого же шага, а не со следующего.
+                    commands = pad.read()
+                    if only is not None:
+                        commands = {n: v for n, v in commands.items() if n in only}
+                elif event:
+                    print(f"\n{event}: отпустите стики и дождитесь остановки.")
         else:
             commands = {}
             if not warned_disconnect:
@@ -487,7 +549,9 @@ def usb_loop(
 
         if now - last_status >= STATUS_INTERVAL_S:
             last_status = now
-            print(f"\r{tuner.status_line()} | {arm.status_line()}   ", end="", flush=True)
+            profile = (tuner.status_line() if switch is None
+                       else " ".join(f"{p.key} {p.text()}" for p in tuner.params))
+            print(f"\r[{modes.current}] {profile} | {arm.status_line()}   ", end="", flush=True)
 
         # Шаг по расписанию, а не «работа + сон»: иначе период плыл бы
         # вместе с временем работы.

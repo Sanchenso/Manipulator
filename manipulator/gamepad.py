@@ -39,10 +39,14 @@ class Gamepad:
         # Доля скорости сразу за мёртвой зоной, тоже с крестовины. Общая —
         # для осей без своего min_ratio; своя — у базы: она быстрее.
         self.min_ratio = float(cfg.get("min_ratio", 0.0))
-        self.axis_min_ratio = {
-            name: float(spec["min_ratio"])
-            for name, spec in cfg["axes"].items() if "min_ratio" in spec
+        # Раскладка — копия, а не cfg: режим (modes.py) меняет в ней номер
+        # оси и порог, и вернуть исходную должно быть откуда.
+        self.axes: dict[str, dict[str, Any]] = {
+            name: dict(spec) for name, spec in cfg["axes"].items()
         }
+        # Одна ось за раз (режим «малыш»): едет только та, куда стик отклонён
+        # сильнее, — без неожиданных диагоналей.
+        self.one_axis = False
         # Про какие оси уже ругались. Жаловаться каждый круг цикла нельзя:
         # 50 раз в секунду — это не диагностика, а забитый экран.
         self._warned_axes: set[int] = set()
@@ -114,9 +118,17 @@ class Gamepad:
 
         result: dict[str, float] = {}
 
-        for name, spec in self.cfg["axes"].items():
-            value = self._axis(spec["axis"])
-            value = _apply_deadzone(value, spec.get("deadzone", 0.0))
+        deflection = {
+            name: _apply_deadzone(self._axis(spec["axis"]), spec.get("deadzone", 0.0))
+            for name, spec in self.axes.items()
+        }
+        if self.one_axis and any(deflection.values()):
+            leader = max(deflection, key=lambda name: abs(deflection[name]))
+            deflection = {name: value if name == leader else 0.0
+                          for name, value in deflection.items()}
+
+        for name, spec in self.axes.items():
+            value = deflection[name]
             # Кривая отклика после мёртвой зоны: малое отклонение даёт ещё
             # меньшую скорость — точнее у цели, — а полный ход остаётся полным.
             # Та же формула, что `expo` у жестов.
@@ -127,7 +139,7 @@ class Gamepad:
             # любом гладком сигнале. Скачок 0 → min_ratio сглаживает рампа,
             # а сдвиг меньше минимума делается коротким тычком стика.
             if value:
-                floor = self.axis_min_ratio.get(name, self.min_ratio)
+                floor = float(spec.get("min_ratio", self.min_ratio))
                 value = math.copysign(floor + (1.0 - floor) * abs(value), value)
             if spec.get("invert", False):
                 value = -value
