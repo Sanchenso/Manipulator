@@ -46,6 +46,14 @@ ACCEL_UNIT_US_PER_S2 = 312.5
 MAX_SPEED_UNITS = 16383     # предел двухбайтового значения протокола
 MAX_ACCEL_UNITS = 255
 
+# Объезд (_escape: подъём и спуск у дна, ловушка): пробный сдвиг точки и
+# насколько дальше заданного направления можно искать допустимое. Спуску
+# меньше: на пологом дне (наклон до 15°) рука не должна уезжать вбок, пока
+# держат «вниз».
+ESCAPE_PROBE_MM = 0.5
+ESCAPE_MAX_TURN_DEG = 85
+ESCAPE_MAX_SINK_TURN_DEG = 75
+
 
 @dataclass
 class Joint:
@@ -311,6 +319,8 @@ class Arm:
         по отдельности горизонталь и вертикаль: их оператор задал сам, и
         скольжение вдоль предела идёт только по ним. Не влезло и так —
         подползаем к пределу укороченным шагом в том же направлении.
+        Не сдвинулись совсем — последняя попытка, _escape(): подъём и спуск
+        у дна, выход из ловушки.
         """
         lift, reach = self.joints["lift"], self.joints["reach"]
         vz = lift.eff * self.tool_speed_mm_s
@@ -330,11 +340,76 @@ class Arm:
                 return
 
         rates = self._tool_rates(vr, vz)
+        moved = False
         if rates is not None:
             for fraction in (0.5, 0.25):
                 if self._try_pair(rates[0] * dt * fraction, rates[1] * dt * fraction):
+                    moved = True
                     break
+        if not moved:
+            self._escape(vr, vz, dt)
         lift.blocked = reach.blocked = True
+
+    def _fits(self, vr: float, vz: float) -> bool:
+        """Влезает ли сдвиг точки на ESCAPE_PROBE_MM в направлении (vr, vz)."""
+        rates = self._tool_rates(vr, vz)
+        if rates is None:
+            return False
+        lift, reach = self.joints["lift"], self.joints["reach"]
+        saved = lift.target_us, reach.target_us
+        norm = math.hypot(vr, vz)
+        fits = self._try_pair(rates[0] / norm * ESCAPE_PROBE_MM, rates[1] / norm * ESCAPE_PROBE_MM)
+        lift.target_us, reach.target_us = saved
+        return fits
+
+    def _near_floor(self) -> bool:
+        """Точка ближе к нижней границе lift, чем к верхней (ящик и область)."""
+        lift, reach = self.joints["lift"], self.joints["reach"]
+        lo, hi = lift.min_us, lift.max_us
+        if self._lr:
+            bounds = self.envelope.bounds_us(reach.target_us)
+            if bounds is not None:
+                lo, hi = max(lo, bounds[0]), min(hi, bounds[1])
+        return lift.target_us - lo <= hi - lift.target_us
+
+    def _escape(self, vr: float, vz: float, dt: float) -> None:
+        """Объезд, когда шаг точки не прошёл совсем (решено 31.10.2026).
+        Едем по ближайшему допустимому направлению, не дальше
+        ESCAPE_MAX_TURN_DEG от заданного. Три случая:
+
+        - Подъём от дна: оператор просит вверх (vz > 0), а точка у нижней
+          границы. Тогда рука поднимается всегда — по направлению, которое
+          тоже ведёт вверх. У дальнего низа граница наклона захвата завалена
+          вперёд, и чистое «вверх» в неё упирается: без этого из точки «взять
+          со стола» (lift 1248 / reach 2208) было не выбраться. У потолка
+          и без подъёма в команде — по-прежнему строго.
+        - Спуск у дна (vz < 0) — зеркально, но не дальше
+          ESCAPE_MAX_SINK_TURN_DEG. Дно области всюду спускается к точке
+          «взять со стола», и «вниз» по нему ведёт туда; на пологих участках
+          (r 178…229, наклон 7…13°) точка встаёт, а не уезжает вбок.
+        - Ловушка: угол, откуда не выпускает ни одно из восьми направлений
+          стика (в том же углу допустим клин около 8°).
+
+        В остальных случаях правило 24.10 строгое: у предела точка стоит.
+        В arm.c этого нет: там каждый сустав режется отдельно, и запереть
+        точку нельзя. Переносить вместе с правилом 24.10 (шаг 1 этапа 10).
+        """
+        floor = vz != 0 and self._near_floor()
+        if not floor and any(self._fits(math.cos(k * math.pi / 4), math.sin(k * math.pi / 4))
+                             for k in range(8)):
+            return
+        speed, heading = math.hypot(vr, vz), math.atan2(vz, vr)
+        max_turn = ESCAPE_MAX_SINK_TURN_DEG if floor and vz < 0 else ESCAPE_MAX_TURN_DEG
+        for turn in range(5, max_turn + 1, 5):
+            for angle in (heading + math.radians(turn), heading - math.radians(turn)):
+                d_r, d_z = math.cos(angle), math.sin(angle)
+                if floor and d_z * vz <= 0:     # подъём — только вверх, спуск — вниз
+                    continue
+                if not self._fits(d_r, d_z):
+                    continue
+                rates = self._tool_rates(speed * d_r, speed * d_z)
+                if rates is not None and self._try_pair(rates[0] * dt, rates[1] * dt):
+                    return
 
     def stop(self) -> None:
         """Обнулить скорости сразу, мимо рампы: аварийный стоп, как arm_stop()."""

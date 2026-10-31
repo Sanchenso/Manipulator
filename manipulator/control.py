@@ -323,6 +323,12 @@ def profile_params(arm: Arm, pad: Gamepad) -> list[Param]:
     def set_expo(value: float) -> None:
         pad.expo = value
 
+    def set_min(value: float) -> None:
+        pad.min_ratio = value
+
+    def set_base_min(value: float) -> None:
+        pad.axis_min_ratio["base"] = value
+
     params = [speed(["base"], 100, 4000,
                     "max_speed_us_per_s base: joints.c и arm_sg90.yaml")]
     if arm.cartesian:
@@ -344,7 +350,17 @@ def profile_params(arm: Arm, pad: Gamepad) -> list[Param]:
         Param(
             key="expo", get=lambda: pad.expo, set=set_expo,
             lo=1.0, hi=3.0, step=0.1, mul=False, fmt=".1f",
-            where="expo в gamepad_xbox.yaml; на шаге 2 — в ble_link.c",
+            where="expo в gamepad_xbox.yaml и STICK_EXPO в ble_link.c",
+        ),
+        Param(
+            key="min", get=lambda: pad.min_ratio, set=set_min,
+            lo=0.0, hi=0.6, step=0.05, mul=False, fmt=".2f",
+            where="min_ratio в gamepad_xbox.yaml и STICK_MIN_RATIO в ble_link.c",
+        ),
+        Param(
+            key="min b", get=lambda: pad.axis_min_ratio.get("base", pad.min_ratio),
+            set=set_base_min, lo=0.0, hi=0.6, step=0.01, mul=False, fmt=".2f",
+            where="axes.base.min_ratio в gamepad_xbox.yaml и BASE_MIN_RATIO в ble_link.c",
         ),
     ]
     return params

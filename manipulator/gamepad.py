@@ -36,6 +36,13 @@ class Gamepad:
         self.connected = False
         # Кривая отклика стиков, меняется на ходу (стенд шага 0, крестовина).
         self.expo = float(cfg.get("expo", 1.0))
+        # Доля скорости сразу за мёртвой зоной, тоже с крестовины. Общая —
+        # для осей без своего min_ratio; своя — у базы: она быстрее.
+        self.min_ratio = float(cfg.get("min_ratio", 0.0))
+        self.axis_min_ratio = {
+            name: float(spec["min_ratio"])
+            for name, spec in cfg["axes"].items() if "min_ratio" in spec
+        }
         # Про какие оси уже ругались. Жаловаться каждый круг цикла нельзя:
         # 50 раз в секунду — это не диагностика, а забитый экран.
         self._warned_axes: set[int] = set()
@@ -114,6 +121,14 @@ class Gamepad:
             # меньшую скорость — точнее у цели, — а полный ход остаётся полным.
             # Та же формула, что `expo` у жестов.
             value = math.copysign(abs(value) ** self.expo, value)
+            # Нижний порог: сразу за мёртвой зоной не ноль, а min_ratio.
+            # Медленнее ~250 мкс/с DS3218 едет прыжками — её мёртвая зона
+            # 3 мкс (Control Center, 31.10.2026), — и ползание дрожит при
+            # любом гладком сигнале. Скачок 0 → min_ratio сглаживает рампа,
+            # а сдвиг меньше минимума делается коротким тычком стика.
+            if value:
+                floor = self.axis_min_ratio.get(name, self.min_ratio)
+                value = math.copysign(floor + (1.0 - floor) * abs(value), value)
             if spec.get("invert", False):
                 value = -value
             result[name] = value

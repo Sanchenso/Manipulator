@@ -20,24 +20,25 @@ const joint_t JOINTS[] = {
         .min_us = 368,      // DS3218-270 с 31.10.2026: = механика (проверено на железе)
         .max_us = 2608,
         .home_us = 1520,
-        .max_speed_us_per_s = 750,
+        .max_speed_us_per_s = 1990,   // стенд 31.10.2026, = arm_sg90.yaml
     },
     {
         .name = "lift",
         .channel = MAESTRO_CH_LIFT,
-        .min_us = 1200,     // DS3218
-        .max_us = 2250,     // расширено по замеру 24–26.10.2026
+        .min_us = 1248,     // DS3218. = Maestro: низ «взять со стола» при reach 2208
+        .max_us = 2256,     // = Maestro; внутри LR_ENVELOPE верх всё равно 2250
         .home_us = 1530,
-        .max_speed_us_per_s = 600,
+        .max_speed_us_per_s = 1840,   // профиль 31.10.2026, = arm_sg90.yaml
     },
     {
         .name = "reach",
         .channel = MAESTRO_CH_REACH,
-        .min_us = 1050,     // DS3218. Сужено с 704 (замер 24–26.10.2026): ниже
-                            // захват перестаёт быть параллелен столу
-        .max_us = 2208,
+        .min_us = 1070,     // DS3218. Не Maestro (там 704): ниже 1050 захват
+                            // перестаёт быть параллелен столу (замер 24–26.10.2026),
+                            // 1070 — первая строка LR_ENVELOPE
+        .max_us = 2208,     // = Maestro. Точка «взять со стола»: lift 1248 / reach 2208
         .home_us = 1463,
-        .max_speed_us_per_s = 600,
+        .max_speed_us_per_s = 1840,   // профиль 31.10.2026, = arm_sg90.yaml
     },
     {
         .name = "grip",
@@ -45,7 +46,7 @@ const joint_t JOINTS[] = {
         .min_us = 912,      // MG90S
         .max_us = 2400,
         .home_us = 1653,
-        .max_speed_us_per_s = 1250,
+        .max_speed_us_per_s = 1900,   // профиль 31.10.2026, = arm_sg90.yaml
     },
 };
 
@@ -55,7 +56,7 @@ const size_t JOINT_COUNT = sizeof(JOINTS) / sizeof(JOINTS[0]);
 // Граница — первое из трёх: звенья касаются, серва гудит, захват перестаёт быть
 // параллелен столу. Низ почти везде задаёт наклон захвата. 2250 у lift — предел
 // «ящика». Вне таблицы область не ограничивает, поэтому первая строка совпадает
-// с безопасным минимумом reach (1050 + JOINT_SAFETY_MARGIN_US).
+// с минимумом reach (1070), а последняя — с максимумом (2208).
 const envelope_pt_t LR_ENVELOPE[] = {
     { .reach_us = 1070, .lift_lo_us = 1980, .lift_hi_us = 2020 },   // верх снят при reach 1050
     { .reach_us = 1100, .lift_lo_us = 1947, .lift_hi_us = 2250 },   // низ — интерполяция 1070..1350
@@ -66,6 +67,7 @@ const envelope_pt_t LR_ENVELOPE[] = {
     { .reach_us = 2000, .lift_lo_us = 1300, .lift_hi_us = 2250 },
     { .reach_us = 2150, .lift_lo_us = 1350, .lift_hi_us = 2050 },
     { .reach_us = 2200, .lift_lo_us = 1300, .lift_hi_us = 2000 },   // низ — губки на столе (проход 3)
+    { .reach_us = 2208, .lift_lo_us = 1248, .lift_hi_us = 1990 },   // низ — взять со стола (31.10.2026); верх — продолжение 2150..2200
 };
 
 const size_t LR_ENVELOPE_COUNT = sizeof(LR_ENVELOPE) / sizeof(LR_ENVELOPE[0]);

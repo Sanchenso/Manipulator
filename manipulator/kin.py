@@ -144,11 +144,11 @@ class Envelope:
     def __bool__(self) -> bool:
         return len(self.rows) >= 2
 
-    def violation_us(self, lift_us: float, reach_us: float) -> float:
-        """Насколько (lift, reach) вне области, мкс по lift. 0 — внутри."""
+    def bounds_us(self, reach_us: float) -> tuple[float, float] | None:
+        """Допустимый отрезок lift при этом reach. None — вне таблицы."""
         rows = self.rows
         if len(rows) < 2 or reach_us < rows[0][0] or reach_us > rows[-1][0]:
-            return 0.0
+            return None
 
         k = 1
         while k < len(rows) - 1 and reach_us > rows[k][0]:
@@ -157,8 +157,14 @@ class Envelope:
 
         span = b[0] - a[0]
         t = (reach_us - a[0]) / span if span > 0 else 0.0
-        lo = a[1] + t * (b[1] - a[1])
-        hi = a[2] + t * (b[2] - a[2])
+        return a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])
+
+    def violation_us(self, lift_us: float, reach_us: float) -> float:
+        """Насколько (lift, reach) вне области, мкс по lift. 0 — внутри."""
+        bounds = self.bounds_us(reach_us)
+        if bounds is None:
+            return 0.0
+        lo, hi = bounds
 
         if lift_us < lo:
             return lo - lift_us

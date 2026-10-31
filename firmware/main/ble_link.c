@@ -1,5 +1,6 @@
 #include "ble_link.h"
 
+#include <math.h>
 #include <string.h>
 
 #include "arm.h"
@@ -20,6 +21,23 @@ static const char *TAG = "ble_link";
 // чаще бессмысленно, реже — значит дискретизировать уже готовые числа
 // второй раз.
 #define BLE_LINK_PERIOD_MS (1000 / ARM_LOOP_HZ)
+
+// Нижний порог скорости стиков: сразу за мёртвой зоной не ноль, а эта доля.
+// Медленнее ~250 мкс/с DS3218 едет прыжками — её мёртвая зона 3 мкс
+// (Control Center, 31.10.2026), — и ползание дрожит при любом гладком
+// сигнале. Скачок 0 → порог сглаживает рампа arm.c, а сдвиг меньше минимума
+// делается коротким тычком стика. ДУБЛЬ min_ratio из config/gamepad_xbox.yaml.
+#define STICK_MIN_RATIO 0.25f
+
+// У базы порог свой: она быстрее (1990 мкс/с), и общий 0.25 дал бы минимум
+// 500 мкс/с — тычок на ~29°. 0.13 × 1990 ≈ 260 мкс/с, над порогом дрожи.
+// ДУБЛЬ axes.base.min_ratio из config/gamepad_xbox.yaml.
+#define BASE_MIN_RATIO 0.13f
+
+// Кривая отклика стиков выше порога: доля = порог + (1 − порог) × ход^STICK_EXPO.
+// Больше 1 — малый ход даёт скорость ближе к порогу, полный ход остаётся
+// полным. ДУБЛЬ expo из config/gamepad_xbox.yaml.
+#define STICK_EXPO 2.0f
 
 // Порядок суставов — по ИМЕНАМ, как и в протоколе link.c: в joints.h
 // строки могут переехать, а раскладка геймпада от этого меняться
@@ -85,9 +103,9 @@ static void on_report(const ble_pad_state_t *state)
 // по номерам: там оси SDL на стороне ПК, здесь сырой HID, и общего
 // у них нет ничего, кроме мёртвой зоны.
 //
-//   base  ← правый стик X, без инверсии: стик вправо → к max_us, на
-//           MG946R это поворот вправо (стенд, 24.10.2026); на DS3218-270
-//           (с 31.10.2026) не перепроверено
+//   base  ← правый стик X, без инверсии: стик вправо → к max_us, это
+//           поворот вправо (MG946R — стенд 24.10.2026, DS3218-270 —
+//           стенд 31.10.2026)
 //   lift  ← правый стик Y, инверсия: стик вверх → к max_us
 //   reach ← левый стик Y,  инверсия: стик вперёд → к max_us
 //   grip  ← курки навстречу: LT открывает (к max_us),
@@ -96,6 +114,19 @@ static void on_report(const ble_pad_state_t *state)
 // Знак минус — это и есть invert: true из конфига. В ble_pad.c оси
 // нормированы по-SDL'овски (вправо и вниз положительные), поэтому
 // правило переносится один в один.
+//
+// Мёртвая зона уже снята в ble_pad.c; здесь поверх неё — кривая и нижний
+// порог, как в Gamepad.read() стенда. Курков захвата они не касаются.
+static float stick_curve(float value, float min_ratio)
+{
+    if (value == 0.0f) {
+        return 0.0f;
+    }
+    float shaped = powf(value > 0.0f ? value : -value, STICK_EXPO);
+    float magnitude = min_ratio + (1.0f - min_ratio) * shaped;
+    return value > 0.0f ? magnitude : -magnitude;
+}
+
 static void apply(const ble_pad_state_t *pad, bool allow)
 {
     if (!allow) {
@@ -112,9 +143,9 @@ static void apply(const ble_pad_state_t *pad, bool allow)
 
     arm_hold_enable();
 
-    arm_set_velocity((size_t)s_base, pad->rx);
-    arm_set_velocity((size_t)s_lift, -pad->ry);
-    arm_set_velocity((size_t)s_reach, -pad->ly);
+    arm_set_velocity((size_t)s_base, stick_curve(pad->rx, BASE_MIN_RATIO));
+    arm_set_velocity((size_t)s_lift, stick_curve(-pad->ry, STICK_MIN_RATIO));
+    arm_set_velocity((size_t)s_reach, stick_curve(-pad->ly, STICK_MIN_RATIO));
 
     // Оба курка зажаты — суммарно ноль, захват стоит. Это разумно.
     float grip = pad->lt - pad->rt;
