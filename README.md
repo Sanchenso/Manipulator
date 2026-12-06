@@ -46,6 +46,7 @@ Pololu Micro Maestro: пульт (геймпад Xbox по BLE или рука �
 | Питание | MP1584 → 5 В логика, UBEC 10A → 6 В сервы | 3S Li-ion, SW1 — общий выключатель |
 | Пульт | Xbox Wireless Controller | **BLE напрямую к плате**; через ПК по Wi-Fi — запасной путь |
 | Камера жестов | LilyGO T-Camera S3 (OV2640) | USB-камера (UVC) на ПК, [docs/tcam.md](docs/tcam.md) |
+| Камера над столом | Raspberry Pi 4B + Pi Camera rev 1.3 (OV5647, CSI) | машинное зрение, начато 06.12.2026, [docs/pi_camera.md](docs/pi_camera.md) |
 
 Схема — `C:\Engineer_design\kicad_project\test`.
 
@@ -65,6 +66,8 @@ Pololu Micro Maestro: пульт (геймпад Xbox по BLE или рука �
 | Замер и подгонка кинематики | [docs/calibration.md](docs/calibration.md), [docs/calibration_lr.md](docs/calibration_lr.md) |
 | Управление жестами | [docs/gestures.md](docs/gestures.md) |
 | Камера T-Camera S3 | [docs/tcam.md](docs/tcam.md) |
+| Raspberry Pi и камера OV5647 | [docs/pi_camera.md](docs/pi_camera.md) |
+| Дальняя дорога (робот «Шарик»), набросок | [docs/rover.md](docs/rover.md) |
 
 ## Быстрый старт: прошивка
 
@@ -221,6 +224,7 @@ tools/           диагностика и утилиты
                       (ДВИГАЕТ манипулятор, пределы стенда не действуют)
   fit_kinematics.py   подгонка модели кинематики по замеру
   check_workspace.py  генерация и проверка рабочей области позиционного режима
+  pi/csi_test.sh   прогон камеры на Raspberry: пропуски кадров, ошибки CSI
   tcam_uvc/        ОТДЕЛЬНАЯ прошивка T-Camera S3 как USB-камеры (UVC).
                    Заливка затирает голосовую прошивку Otto на этой плате
   ble_probe/       ОТДЕЛЬНАЯ прошивка-разведчик: ищет геймпад по BLE
